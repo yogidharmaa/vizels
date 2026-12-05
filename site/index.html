@@ -105,7 +105,7 @@
     <h1>Tersembunyi di atas,<br><span>siap saat dibutuhkan.</span></h1>
     <p class="lead">Vizels adalah notch kecil di tepi atas layar Windows. Arahkan kursor, dan pengingat, agenda, musik, timer, serta kecepatan internetmu terbuka dalam satu panel.</p>
     <div class="cta">
-      <a class="btn primary" href="https://github.com/yogidharmaa/vizels/releases/latest">Unduh untuk Windows</a>
+      <a class="btn primary" id="dl" href="https://github.com/yogidharmaa/vizels/releases/latest">Unduh untuk Windows</a>
       <a class="btn" href="#pasang">Cara pasang</a>
     </div>
     <p class="small">Gratis · Windows 10/11 (64-bit) · Pembaruan otomatis dari dalam aplikasi</p>
@@ -126,7 +126,7 @@
   <section id="pasang">
     <h2>Cara pasang</h2>
     <ol class="steps">
-      <li>Buka <a href="https://github.com/yogidharmaa/vizels/releases/latest">rilis terbaru</a> lalu unduh <b>Vizels_…_x64-setup.exe</b>.</li>
+      <li>Klik <b>Unduh untuk Windows</b> di atas (satu file <b>Vizels_…_x64-setup.exe</b>; atau ambil dari <a href="https://github.com/yogidharmaa/vizels/releases/latest">halaman rilis</a>).</li>
       <li>Jalankan installer. Kalau muncul <b>"Windows protected your PC"</b>, klik <b>More info → Run anyway</b>. Installer belum bertanda tangan sertifikat berbayar.</li>
       <li>Vizels muncul sebagai notch di tengah atas layar. Arahkan kursor ke notch untuk membukanya. Pengaturan ada di ikon gir.</li>
       <li>Versi berikutnya masuk sendiri: notch menawarkan <b>Pasang</b> saat ada pembaruan.</li>
@@ -148,5 +148,15 @@
     <span><a href="privacy.html">Kebijakan privasi</a> · <a href="https://github.com/yogidharmaa/vizels">GitHub</a> · <a href="https://github.com/yogidharmaa/vizels/issues">Kontak &amp; masukan</a></span>
   </footer>
 </div>
+<script>
+  // Point the button straight at the newest installer; if GitHub can't be reached it keeps the releases link.
+  fetch('https://api.github.com/repos/yogidharmaa/vizels/releases/latest')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((rel) => {
+      const a = rel && (rel.assets || []).find((x) => /_x64-setup\.exe$/.test(x.name));
+      if (a) document.getElementById('dl').href = a.browser_download_url;
+    })
+    .catch(() => {});
+</script>
 </body>
 </html>
