@@ -49,7 +49,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdEODlEMDFEMjg0QjU1NkUKUldSdVZVc29IZENKZmRnVlc5ZkNoTDNpN2R2c2lsU3c5bk5ncHA5Undza0hBM2p4bTBTZ3lNOUUK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI4QTdENjk0MjAwOUQ3NDAKUldSQTF3a2dsTmFuS0JDdnJkdmRZNkJsVG5UVmJjeVJ4ZFpFRlk1TWMxdm1adnR3blB1UCtZMTcK",
       "endpoints": ["https://github.com/yogidharmaa/vizels/releases/latest/download/latest.json"],
       "windows": {
         "installMode": "passive"
