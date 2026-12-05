@@ -11,7 +11,7 @@ penerus Island V.4.0 / NetSpeed Monitor.
 | --- | --- |
 | **Beranda** | Jam besar, cuaca (opsional), dua agenda berikutnya (dengan tombol **Gabung** rapat), riwayat notifikasi Vizels, timer, pemutar mini. |
 | **Pengingat** | Tulis bahasa sehari-hari (`besok jam 9 rapat`, `30 detik lagi cek oven`), atur tanggal/jam/detik manual, ulangi, dan **lampiran** (file, folder, link) yang tinggal diklik saat waktunya tiba. |
-| **Kalender** | Google Calendar & Tasks (opsional, hanya baca), 7 hari ke depan, pilih kalender, tombol **Gabung** untuk Meet / Zoom / Teams / Webex. |
+| **Kalender** | Google Calendar (baca + buat acara dengan warna dan pengingat sendiri) & Tasks (baca, centang, tambah, ubah, hapus) (opsional), 7 hari ke depan, pilih kalender, tombol **Gabung** untuk Meet / Zoom / Teams / Webex. |
 | **Media** | Lagu yang sedang diputar (Spotify, browser, dll.): seek, acak, ulangi, volume per aplikasi, dan **lirik** sinkron (opsional, default mati). |
 | **Timer** | Timer biasa dan Pomodoro (fokus, istirahat, istirahat panjang). |
 | **Kecepatan** | Monitor internet dari NetSpeed Monitor: kecepatan live, total, laporan harian/mingguan/bulanan, ekspor PNG. |
@@ -62,7 +62,7 @@ Membuat client di Google Cloud:
 2. **APIs & Services → Library** → aktifkan **Google Calendar API** dan **Google Tasks API**.
 3. **Google Auth Platform → Branding**: nama aplikasi **Vizels** + email. **Audience**: *External*, tambahkan
    akun Google-mu di **Test users**.
-4. **Data Access**: tambahkan scope `calendar.events.readonly`, `calendar.calendarlist.readonly`, `tasks.readonly`.
+4. **Data Access**: tambahkan scope `calendar.events`, `calendar.calendarlist.readonly`, `tasks`.
 5. **Clients → Create client → Desktop app** → salin Client ID dan secret.
 
 Selama status masih **Testing**, Google mengakhiri izin setiap 7 hari dan Vizels akan meminta

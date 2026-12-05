@@ -4,6 +4,7 @@
   import { fmtDue } from '../../lib/i18n';
   import type { Reminder } from '../../lib/types';
   import Icon from '../../ui/Icon.svelte';
+  import GTasks from '../../ui/GTasks.svelte';
 
   interface Props {
     r: Reminder;
@@ -40,6 +41,9 @@
       {/if}
     </span>
   </button>
+  {#if r.gtaskId}
+    <span class="files cloud" title={t('rem.google')}><GTasks size={13} /></span>
+  {/if}
   {#if r.attachments.length}
     <span class="files" class:warn={missing} title={t('rem.files', { n: r.attachments.length })}>
       <Icon name="clip" size={11} stroke={2.4} />{r.attachments.length}
@@ -70,14 +74,14 @@
     height: 46px;
     padding: 0 8px 0 10px;
     border-radius: 13px;
-    background: #0e0e11;
+    background: var(--surface);
     transition:
       background 0.16s,
       opacity 0.25s,
       transform 0.25s;
   }
   .rr:hover {
-    background: #141418;
+    background: var(--surface-hi);
   }
   .rr.done {
     opacity: 0.35;
@@ -161,6 +165,10 @@
     font: 600 11px/1 var(--font);
     color: var(--txt2);
   }
+  .files.cloud {
+    padding: 0 6px;
+    color: #8ab4f8;
+  }
   .files.warn {
     color: #fde68a;
     background: #2a1f06;
@@ -173,7 +181,7 @@
     gap: 2px;
     padding-left: 18px;
     transform: translateY(-50%);
-    background: linear-gradient(90deg, transparent, #141418 16px);
+    background: linear-gradient(90deg, transparent, var(--surface-hi) 16px);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.16s;

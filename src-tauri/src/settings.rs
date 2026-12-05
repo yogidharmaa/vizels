@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 
 pub const SPEED_UNITS: [&str; 4] = ["KB/s", "MB/s", "Kbps", "Mbps"];
-/// Notch placement presets (Settings → Tampilan).
-pub const POSITIONS: [&str; 5] = ["top", "top-float", "top-right", "bottom", "free"];
 /// Dot-scroll pages, in their default order.
 pub const PAGES: [&str; 6] = ["home", "reminders", "calendar", "media", "timer", "speed"];
 const FACE_LEFT: [&str; 4] = ["clockDate", "clock", "speed", "today"];
 const FACE_RIGHT: [&str; 4] = ["next", "speed", "today", "none"];
 const LYRICS_SOURCES: [&str; 3] = ["both", "lrclib", "local"];
+/// What the resting notch can rotate through while a song plays without a lyric line.
+pub const AMBIENT: [&str; 6] = ["song", "clock", "agenda", "weather", "speed", "today"];
+const AMBIENT_DEFAULT: [&str; 4] = ["song", "clock", "agenda", "weather"];
 
 pub const DEFAULT_SHORTCUT_QUICK: &str = "Ctrl+Alt+R";
 
@@ -78,6 +79,8 @@ pub struct Settings {
     pub calendar_ids: Vec<String>,
     pub follow_google_reminders: bool,
     pub show_past_events: bool,
+    /// Google's holiday calendars appear in the Agenda (no alerts for them).
+    pub show_holidays: bool,
     pub join_button: bool,
     pub join_lead_minutes: u32,
 
@@ -90,6 +93,14 @@ pub struct Settings {
     pub lyrics_in_notch: bool,
     pub lyrics_folder: String,
     pub lyrics_offset_ms: i64,
+    /// While a song plays without a lyric line, the resting notch also rotates through other widgets.
+    pub media_rotate: bool,
+    /// Seconds the song stays before the next widget takes over.
+    pub media_rotate_sec: u32,
+    /// Seconds each of the other widgets stays.
+    pub media_rotate_hold_sec: u32,
+    /// Widgets in rotation order (`song` is always in it).
+    pub media_rotate_items: Vec<String>,
 }
 
 impl Default for Settings {
@@ -137,6 +148,7 @@ impl Default for Settings {
             calendar_ids: Vec::new(),
             follow_google_reminders: true,
             show_past_events: false,
+            show_holidays: true,
             join_button: true,
             join_lead_minutes: 5,
 
@@ -147,6 +159,10 @@ impl Default for Settings {
             lyrics_in_notch: true,
             lyrics_folder: String::new(),
             lyrics_offset_ms: 0,
+            media_rotate: true,
+            media_rotate_sec: 30,
+            media_rotate_hold_sec: 6,
+            media_rotate_items: AMBIENT_DEFAULT.iter().map(|p| p.to_string()).collect(),
         }
     }
 }
@@ -163,7 +179,8 @@ impl Settings {
         if self.language != "en" {
             self.language = "id".into();
         }
-        one_of(&mut self.position, &POSITIONS, "top");
+        // The notch always lives top-center; placement is not a user option (old saves are reset).
+        self.position = "top".into();
         one_of(&mut self.face_left, &FACE_LEFT, "clockDate");
         one_of(&mut self.face_right, &FACE_RIGHT, "next");
         one_of(&mut self.lyrics_source, &LYRICS_SOURCES, "both");
@@ -186,6 +203,19 @@ impl Settings {
             pages = PAGES.iter().map(|p| p.to_string()).collect();
         }
         self.pages = pages;
+
+        let mut items: Vec<String> = Vec::new();
+        for p in &self.media_rotate_items {
+            if AMBIENT.contains(&p.as_str()) && !items.contains(p) {
+                items.push(p.clone());
+            }
+        }
+        if !items.iter().any(|p| p == "song") {
+            items.insert(0, "song".into());
+        }
+        self.media_rotate_items = items;
+        self.media_rotate_sec = self.media_rotate_sec.clamp(10, 600);
+        self.media_rotate_hold_sec = self.media_rotate_hold_sec.clamp(3, 120);
 
         self.shortcut_quick = self.shortcut_quick.trim().chars().take(40).collect();
         self.weather_city = self.weather_city.trim().chars().take(60).collect();

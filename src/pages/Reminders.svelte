@@ -3,8 +3,32 @@
   import { flip } from 'svelte/animate';
   import { fade } from 'svelte/transition';
   import { store, t } from '../lib/state.svelte';
+  import { dayDiff } from '../lib/format';
+  import { fmtDate, fmtDayLabel } from '../lib/i18n';
+  import type { Reminder } from '../lib/types';
   import Icon from '../ui/Icon.svelte';
   import ReminderRow from '../modules/reminders/ReminderRow.svelte';
+
+  // One section per day (overdue days share "Terlambat"): easier to scan than one long list.
+  const groups = $derived.by(() => {
+    const now = store.now;
+    const map = new Map<number, { at: number; items: Reminder[] }>();
+    for (const r of store.reminders) {
+      const at = r.snoozedUntil ?? r.dueAt;
+      const key = Math.max(-1, dayDiff(at, now));
+      const g = map.get(key);
+      if (g) g.items.push(r);
+      else map.set(key, { at, items: [r] });
+    }
+    return [...map.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([key, g]) => ({
+        key,
+        label: key < 0 ? t('rem.late') : fmtDayLabel(store.lang, g.at, now),
+        sub: key >= 0 && key <= 1 ? fmtDate(store.lang, g.at) : '',
+        items: g.items,
+      }));
+  });
 </script>
 
 <div class="page">
@@ -25,10 +49,17 @@
 
   {#if store.reminders.length}
     <div class="scroll list">
-      {#each store.reminders as r (r.id)}
-        <div animate:flip={{ duration: 260 }} in:fade={{ duration: 180 }} out:fade={{ duration: 140 }}>
-          <ReminderRow {r} />
+      {#each groups as g (g.key)}
+        <div class="sec" class:late={g.key < 0}>
+          <span class="tag">{g.label}</span>
+          {#if g.sub}<span class="subtag">{g.sub}</span>{/if}
+          <span class="cnt2">{g.items.length}</span>
         </div>
+        {#each g.items as r (r.id)}
+          <div animate:flip={{ duration: 260 }} in:fade={{ duration: 180 }} out:fade={{ duration: 140 }}>
+            <ReminderRow {r} />
+          </div>
+        {/each}
       {/each}
     </div>
   {:else}
@@ -83,6 +114,27 @@
     flex: 0 1 auto;
     min-height: 0;
     padding-right: 2px;
+  }
+  .sec {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 10px 4px 3px;
+  }
+  .sec:first-child {
+    padding-top: 2px;
+  }
+  .sec.late .tag {
+    color: var(--yel);
+  }
+  .subtag {
+    font: 400 11px/1 var(--font);
+    color: var(--dim);
+  }
+  .cnt2 {
+    margin-left: auto;
+    font: 600 10.5px/1 var(--font);
+    color: var(--dim);
   }
   .empty-box {
     display: flex;

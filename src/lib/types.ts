@@ -8,6 +8,8 @@ export type Shape = 'notch' | 'pill';
 export type ReportMode = 'daily' | 'weekly' | 'monthly';
 /** Dot-scroll pages of the expanded notch. */
 export type PageId = 'home' | 'reminders' | 'calendar' | 'media' | 'timer' | 'speed';
+/** What the resting notch rotates through while a song plays without a lyric line. */
+export type AmbientId = 'song' | 'clock' | 'agenda' | 'weather' | 'speed' | 'today';
 export type Position = 'top' | 'top-float' | 'top-right' | 'bottom' | 'free';
 export type FaceLeft = 'clockDate' | 'clock' | 'speed' | 'today';
 export type FaceRight = 'next' | 'speed' | 'today' | 'none';
@@ -69,6 +71,7 @@ export interface Settings {
   calendarIds: string[];
   followGoogleReminders: boolean;
   showPastEvents: boolean;
+  showHolidays: boolean;
   joinButton: boolean;
   joinLeadMinutes: number;
 
@@ -79,6 +82,10 @@ export interface Settings {
   lyricsInNotch: boolean;
   lyricsFolder: string;
   lyricsOffsetMs: number;
+  mediaRotate: boolean;
+  mediaRotateSec: number;
+  mediaRotateHoldSec: number;
+  mediaRotateItems: AmbientId[];
 }
 
 export interface SpeedTick {
@@ -171,6 +178,9 @@ export interface Reminder {
   snoozedUntil: number | null;
   createdAt: number;
   attachments: Attachment[];
+  /** Google Tasks copy (set while "send to Google Tasks" is on). */
+  gtaskId?: string | null;
+  gtaskList?: string | null;
 }
 
 export interface GoogleStatus {
@@ -195,6 +205,8 @@ export interface CalEvent {
   joinKind: string | null;
   calendarId: string;
   color: string | null;
+  /** From a Google holiday calendar: Agenda only, never alerts. */
+  holiday: boolean;
 }
 
 export interface CalendarInfo {
@@ -202,6 +214,16 @@ export interface CalendarInfo {
   title: string;
   color: string | null;
   primary: boolean;
+  holiday: boolean;
+  /** Events can be added here (owner / writer). */
+  writable: boolean;
+  /** Pop-up reminders (minutes before) a new event starts with. */
+  defaultReminders: number[];
+}
+
+export interface TaskListInfo {
+  id: string;
+  title: string;
 }
 
 export interface TaskItem {
@@ -209,13 +231,19 @@ export interface TaskItem {
   title: string;
   due: string | null;
   list: string;
+  /** Google Tasks list id (to tick it off). */
+  listId: string;
   overdue: boolean;
+  notes: string;
+  /** Finished (only in the Done history). */
+  done: boolean;
 }
 
 export interface GoogleData {
   events: CalEvent[];
   tasks: TaskItem[];
   calendars: CalendarInfo[];
+  taskLists: TaskListInfo[];
 }
 
 export interface NotchInfo {

@@ -5,11 +5,16 @@
   import { store, t } from '../lib/state.svelte';
   import { fmtClock } from '../lib/format';
   import { fmtDuration } from '../lib/i18n';
+  import { evVars, normHex } from '../lib/evcolor';
   import type { Attachment } from '../lib/types';
   import Icon from '../ui/Icon.svelte';
   import FileBadge from '../ui/FileBadge.svelte';
 
   const a = $derived(store.alertAct);
+  /** The event's own colour: tints the disc, the kicker and the main button. */
+  const evStyle = $derived(
+    a?.source === 'calendar' ? evVars(normHex(typeof a.data?.color === 'string' ? a.data.color : null)) : '',
+  );
   const speed = $derived(a && a.source === 'speed' ? store.speedAlertText(a) : null);
   /** Other reminders ringing at the same time (tap one to show it here). */
   const others = $derived(a?.source === 'reminder' ? store.dueList.filter((x) => x.id !== a.id) : []);
@@ -83,14 +88,14 @@
     <span class="val num" class:up={speed.dir === 'up'}>{speed.dir === 'down' ? '↓' : '↑'} {speed.value}</span>
   </div>
 {:else if a}
-  <div class="rich {a.source}">
+  <div class="rich {a.source}" style={evStyle}>
     <div class="top">
       {#if a.source === 'reminder'}
         <span class="disc big ring" style:--halo="#3b2e08" style:--core="var(--yel)" style:--glyph="#1c1400">
           <Icon name="bell" size={17} stroke={2.2} />
         </span>
       {:else if a.source === 'calendar'}
-        <span class="disc big" style:--halo="#0c2533" style:--core="var(--blue)">
+        <span class="disc big" style:--halo="var(--ev-halo, #0c2533)" style:--core="var(--ev, var(--blue))" style:--glyph="var(--ev-ink, #fff)">
           <Icon name={a.actions.includes('join') ? 'video' : 'calendar'} size={16} stroke={2.2} />
         </span>
       {:else if a.source === 'timer'}
@@ -258,7 +263,7 @@
     margin-bottom: 4px;
   }
   .calendar .kicker {
-    color: var(--blue-rim);
+    color: var(--ev-fg, var(--blue-rim));
   }
   .timer .kicker {
     color: var(--teal);
@@ -336,6 +341,11 @@
   .row .btn.big {
     height: 34px;
     border-radius: 17px;
+  }
+  /* "Open" on an event wears the event's colour. */
+  .calendar .row .btn.big.primary {
+    background: var(--ev, var(--blue));
+    color: var(--ev-ink, #fff);
   }
   .cnt {
     margin-left: 6px;

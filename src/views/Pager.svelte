@@ -27,18 +27,33 @@
     return false;
   }
 
+  /** A scrollable list sits under the pointer but has no room left that way. */
+  function listAtEdge(target: EventTarget | null, dir: 1 | -1): boolean {
+    for (let el = target instanceof Element ? target : null; el && el !== root; el = el.parentElement) {
+      if (el instanceof HTMLElement && el.scrollHeight > el.clientHeight + 2) {
+        const oy = getComputedStyle(el).overflowY;
+        if (oy === 'auto' || oy === 'scroll') return true;
+      }
+    }
+    return false;
+  }
+
   // Non-passive wheel listener; the gesture logic lives in lib/wheel.ts.
   $effect(() => {
     const el = root;
     if (!el) return;
     const pager = new WheelPager();
     const onWheel = (e: WheelEvent) => {
+      // A form / editor is open: pages stay put (lists still scroll natively).
+      if (store.navLocked) return;
       const out = pager.feed(
         { dx: e.deltaX, dy: e.deltaY, mode: e.deltaMode, t: performance.now(), shift: e.shiftKey },
         (dir) => listCanScroll(e.target, dir),
+        (dir) => listAtEdge(e.target, dir),
       );
       if (!out.consume) return;
       e.preventDefault();
+      // stepPage refuses while a form / editor is open.
       if (out.turn) store.stepPage(out.turn);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -77,6 +92,7 @@
         class="arr"
         title={t('pager.prev')}
         aria-label={t('pager.prev')}
+        disabled={store.navLocked}
         onclick={() => store.stepPage(-1)}
       >
         <Icon name="back" size={11} stroke={2.4} />
@@ -88,6 +104,7 @@
           class:on={p === store.activePage}
           title={t(`page.${p}`)}
           aria-label={t(`page.${p}`)}
+          disabled={store.navLocked}
           onclick={() => store.goPage(p)}
         ></button>
       {/each}
@@ -96,6 +113,7 @@
         class="arr"
         title={t('pager.next')}
         aria-label={t('pager.next')}
+        disabled={store.navLocked}
         onclick={() => store.stepPage(1)}
       >
         <Icon name="chevron" size={11} stroke={2.4} />
@@ -141,8 +159,12 @@
       width 0.28s cubic-bezier(0.3, 0.7, 0.3, 1.1),
       background 0.2s;
   }
-  .dot:hover {
+  .dot:hover:not(:disabled) {
     background: var(--dim);
+  }
+  .dot:disabled {
+    cursor: default;
+    opacity: 0.45;
   }
   .dot.on {
     width: 18px;

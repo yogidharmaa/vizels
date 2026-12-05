@@ -619,9 +619,6 @@ pub fn import_v3_settings(path: &std::path::Path, base: &Settings) -> Option<Set
     out.alert_pulse = flag("alert_enabled", out.alert_pulse);
     out.alert_popup = flag("alert_pop", out.alert_popup);
     out.hover_expand = flag("hover_expand", out.hover_expand);
-    if !flag("dock_top", true) {
-        out.position = "free".into();
-    }
     out.splash_enabled = flag("splash_enabled", out.splash_enabled);
     if let Some(v) = s.get("down_warn_val").and_then(|v| v.as_f64()) {
         out.down_warn_val = v;

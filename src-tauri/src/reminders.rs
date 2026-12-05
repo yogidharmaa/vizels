@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::activity::{windows_notify, Activity};
 use crate::attachments::{self, Attachment, AttachmentDraft};
 use crate::state::AppState;
-use crate::{db, util};
+use crate::{db, google, util};
 
 pub const REPEATS: [&str; 4] = ["none", "daily", "weekly", "weekdays"];
 
@@ -34,6 +34,11 @@ pub struct Reminder {
     pub snoozed_until: Option<i64>,
     pub created_at: i64,
     pub attachments: Vec<Attachment>,
+    /// Google Tasks copy of this reminder (set while "send to Google Tasks" is on).
+    #[serde(default)]
+    pub gtask_id: Option<String>,
+    #[serde(default)]
+    pub gtask_list: Option<String>,
 }
 
 impl Reminder {
@@ -303,30 +308,145 @@ pub fn update(
 
 pub fn delete(app: &AppHandle, id: i64) -> Result<(), String> {
     let st = app.state::<AppState>();
-    {
+    let gtask = {
         let conn = st.db.lock().map_err(util::err)?;
+        let g = db::reminder_get(&conn, id)
+            .map_err(util::err)?
+            .and_then(|r| r.gtask_list.zip(r.gtask_id));
         db::reminder_delete(&conn, id).map_err(util::err)?;
-    }
+        g
+    };
     st.bus.remove(&format!("reminder:{id}"));
     changed(app);
+    // The Google copy goes with it (best effort: offline just leaves it there).
+    if let Some((list, task)) = gtask {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = google::task_remove(&app, &list, &task).await;
+        });
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Google Tasks
+
+/// What Google Tasks cannot store of a reminder, as plain text for the task's notes:
+/// the time, the repeat rule, links and the names of local files.
+fn google_notes(r: &Reminder, lang: &str) -> String {
+    let en = lang == "en";
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(dt) = util::local_from_ms(r.due_at) {
+        let at = dt.format("%H:%M");
+        lines.push(if en { format!("At {at}") } else { format!("Pukul {at}") });
+    }
+    let rep = match (r.repeat.as_str(), en) {
+        ("daily", true) => Some("Repeats every day"),
+        ("weekly", true) => Some("Repeats every week"),
+        ("weekdays", true) => Some("Repeats on weekdays"),
+        ("daily", false) => Some("Berulang setiap hari"),
+        ("weekly", false) => Some("Berulang setiap minggu"),
+        ("weekdays", false) => Some("Berulang di hari kerja"),
+        _ => None,
+    };
+    if let Some(s) = rep {
+        lines.push(s.to_string());
+    }
+    for a in r.attachments.iter().filter(|a| a.kind == "link") {
+        lines.push(a.target.clone());
+    }
+    let local: Vec<&str> = r
+        .attachments
+        .iter()
+        .filter(|a| a.kind != "link")
+        .map(|a| a.name.as_str())
+        .collect();
+    if !local.is_empty() {
+        let head = if en { "Files on the PC" } else { "File di PC" };
+        lines.push(format!("{head}: {}", local.join(", ")));
+    }
+    lines.join("\n").chars().take(7000).collect()
+}
+
+/// Reminder + attachments, read in one go (no lock is held afterwards).
+fn load_one(app: &AppHandle, id: i64) -> Result<Option<Reminder>, String> {
+    let st = app.state::<AppState>();
+    let conn = st.db.lock().map_err(util::err)?;
+    let Some(mut r) = db::reminder_get(&conn, id).map_err(util::err)? else {
+        return Ok(None);
+    };
+    r.attachments = db::attachments_for(&conn, id)
+        .map_err(util::err)?
+        .iter()
+        .map(|a| attachments::resolve(&conn, a))
+        .collect();
+    Ok(Some(r))
+}
+
+/// Turns "send to Google Tasks" on (create / update the task) or off (delete it).
+pub async fn google_sync(app: &AppHandle, id: i64, on: bool) -> Result<(), String> {
+    let Some(r) = load_one(app, id)? else {
+        return Ok(());
+    };
+    let st = app.state::<AppState>();
+    let existing = r.gtask_list.clone().zip(r.gtask_id.clone());
+    if on {
+        let lang = st.settings().language;
+        let day = util::local_from_ms(r.due_at)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .ok_or_else(|| "bad_request".to_string())?;
+        let ids = google::task_push(
+            app,
+            existing.as_ref().map(|(l, t)| (l.as_str(), t.as_str())),
+            &r.title,
+            &day,
+            &google_notes(&r, &lang),
+        )
+        .await?;
+        let conn = st.db.lock().map_err(util::err)?;
+        db::reminder_set_gtask(&conn, id, Some((&ids.0, &ids.1))).map_err(util::err)?;
+    } else if let Some((list, task)) = existing {
+        google::task_remove(app, &list, &task).await?;
+        let conn = st.db.lock().map_err(util::err)?;
+        db::reminder_set_gtask(&conn, id, None).map_err(util::err)?;
+    }
+    let _ = app.emit("reminders:changed", ());
     Ok(())
 }
 
 /// Marks a reminder done; repeating reminders move to their next occurrence.
 pub fn complete(app: &AppHandle, id: i64) -> Result<(), String> {
     let st = app.state::<AppState>();
-    {
+    // (task done on Google?, the reminder's Google copy)
+    let follow = {
         let conn = st.db.lock().map_err(util::err)?;
         let Some(r) = db::reminder_get(&conn, id).map_err(util::err)? else {
             return Ok(());
         };
-        match next_due(r.due_at, &r.repeat, util::now_ms()) {
-            Some(next) => db::reminder_reschedule(&conn, id, next).map_err(util::err)?,
-            None => db::reminder_set_done(&conn, id).map_err(util::err)?,
-        }
-    }
+        let finished = match next_due(r.due_at, &r.repeat, util::now_ms()) {
+            Some(next) => {
+                db::reminder_reschedule(&conn, id, next).map_err(util::err)?;
+                false
+            }
+            None => {
+                db::reminder_set_done(&conn, id).map_err(util::err)?;
+                true
+            }
+        };
+        r.gtask_list.zip(r.gtask_id).map(|g| (finished, g))
+    };
     st.bus.remove(&format!("reminder:{id}"));
     changed(app);
+    // Keep the Google copy in step (best effort): tick it off, or move it to the next date.
+    if let Some((finished, (list, task))) = follow {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if finished {
+                let _ = google::task_set_done(&app, &list, &task, true).await;
+            } else {
+                let _ = google_sync(&app, id, true).await;
+            }
+        });
+    }
     Ok(())
 }
 

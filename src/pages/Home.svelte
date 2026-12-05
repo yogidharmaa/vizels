@@ -3,20 +3,59 @@
   // Join for meetings), recent notifications, the running timer and a mini
   // player — like a phone's lock screen.
   import { store, t } from '../lib/state.svelte';
-  import { fmtClock, fmtTimer } from '../lib/format';
-  import { fmtDue, fmtDuration, fmtLongDate, fmtWhen } from '../lib/i18n';
+  import { fmtClock, fmtTimer, startOfDay } from '../lib/format';
+  import { addDays, nextEvent } from '../lib/agenda';
+  import { evVars } from '../lib/evcolor';
+  import { fmtDue, fmtDuration, fmtLongDate, fmtWhen, googleErrorText } from '../lib/i18n';
   import type { IconName } from '../lib/icons';
   import { weatherIcon, weatherLabel } from '../lib/weather';
   import Icon from '../ui/Icon.svelte';
+  import GCal from '../ui/GCal.svelte';
+  import GoogleG from '../ui/GoogleG.svelte';
   import IconButton from '../ui/IconButton.svelte';
+  import { fade } from 'svelte/transition';
+  import { noticeOut } from '../lib/transitions';
 
   const long = $derived(fmtLongDate(store.lang, store.now));
-  const items = $derived(store.nextItems.slice(0, 2));
   const m = $derived(store.media);
   const md = $derived(store.mediaData);
   const timer = $derived(store.timer);
   const w = $derived(store.weather);
-  const notices = $derived(store.notices.slice(0, 3));
+  const notices = $derived(store.notices.slice(0, 8));
+  // "Clear all" lets the rows leave one after another, top to bottom; a single ✕ leaves at once.
+  const STAGGER = 55;
+  let clearing = $state(false);
+  let clearCount = $state(0);
+  function clearAll() {
+    clearCount = notices.length;
+    clearing = true;
+    store.clearNotices();
+    setTimeout(() => (clearing = false), STAGGER * 9 + 500);
+  }
+  // Up next + notifications share ONE scroll area in the middle. Header, clock, timer and
+  // player never shrink, so however much is going on, nothing gets pushed out of the notch.
+  const items = $derived(store.nextItems);
+
+  // Agenda quick access, merged into the date: what is left of today, one tap to the Agenda page.
+  const agendaOn = $derived(store.google.connected && store.settings.calendarEnabled);
+  const todayEvents = $derived.by(() => {
+    const end = addDays(startOfDay(store.now), 1);
+    return store.gdata.events.filter((e) => !e.holiday && e.end > store.now && e.start < end);
+  });
+  const upNext = $derived(nextEvent(todayEvents, store.now));
+  const agendaText = $derived.by(() => {
+    if (!todayEvents.length) return t('home.agendaNone');
+    const n = t('cal.eventsN', { n: todayEvents.length });
+    if (!upNext) return n;
+    return `${n} · ${upNext.start <= store.now ? t('home.agendaNow') : t('home.agendaNext', { t: fmtClock(upNext.start) })}`;
+  });
+  const agendaDots = $derived(todayEvents.slice(0, 3).map((e) => e.color ?? 'var(--blue-rim)'));
+
+  /** Straight into the Google sign-in; without a client ID (own build) Settings explains. */
+  function connectFromHome() {
+    if (store.google.configured) void store.connectGoogle();
+    else store.enterSettings('general');
+  }
 
   const NOTICE_ICON: Record<string, IconName> = {
     reminder: 'bell',
@@ -55,6 +94,7 @@
   <header class="ph">
     <span class="pt">{t('page.home')}</span>
     <span class="hbtns">
+      <IconButton icon="sync" title={t('home.refresh')} size={26} spin={store.refreshing} onclick={() => store.refreshAll()} />
       <IconButton icon="gear" title={t('btn.settings')} size={26} onclick={() => store.enterSettings()} />
       <!-- Quit sits in plain sight (also in the tray and Settings). -->
       <IconButton icon="power" title={t('set.quit')} size={26} danger onclick={() => store.askQuit()} />
@@ -65,6 +105,35 @@
     <span class="big num">{fmtClock(store.now)}</span>
     <span class="date">
       {long.weekday}<br />{long.date}
+      {#if agendaOn}
+        <button type="button" class="agp" title={t('home.agendaOpen')} aria-label="{t('home.agendaOpen')}: {agendaText}" onclick={() => store.goPage('calendar')}>
+          <GCal size={12} />
+          <span class="num">{agendaText}</span>
+          {#if agendaDots.length}
+            <span class="agd" aria-hidden="true">{#each agendaDots as c, i (i)}<i style:background={c}></i>{/each}</span>
+          {/if}
+          <Icon name="chevron" size={10} stroke={2.6} />
+        </button>
+      {:else if !store.google.connected && (store.settings.calendarEnabled || store.settings.tasksEnabled)}
+        <!-- Not signed in (new user): the way in is right here, no need to dig through Settings. -->
+        <span class="cnrow">
+          <button
+            type="button"
+            class="agp cn"
+            disabled={store.google.connecting}
+            title={store.google.error ? googleErrorText(store.lang, store.google.error) : t('home.connectHint')}
+            aria-label={t('home.connectHint')}
+            onclick={connectFromHome}
+          >
+            <span class="gplate" aria-hidden="true"><GoogleG size={11} /></span>
+            <span>{store.google.connecting ? t('set.connecting') : t('home.connect')}</span>
+            {#if !store.google.connecting}<Icon name="chevron" size={10} stroke={2.6} />{/if}
+          </button>
+          {#if store.google.connecting}
+            <button type="button" class="agp cn x" onclick={() => store.cancelConnectGoogle()}>{t('g.cancel')}</button>
+          {/if}
+        </span>
+      {/if}
       {#if w}
         <span
           class="wx"
@@ -80,6 +149,7 @@
     </span>
   </div>
 
+  <div class="mid scroll">
   <div class="sec">
     <span class="tag">{t('home.next')}</span>
     {#each items as i (i.key)}
@@ -90,7 +160,7 @@
           onclick={() => store.goPage(i.kind === 'reminder' ? 'reminders' : 'calendar')}
         >
           <span
-            class="bar"
+            class="dot"
             style:background={i.kind === 'reminder' ? 'var(--yel)' : (i.color ?? 'var(--blue-rim)')}
           ></span>
           <span class="main">
@@ -102,7 +172,7 @@
           {/if}
         </button>
         {#if canJoin(i) && i.joinUrl}
-          <button type="button" class="join" onclick={() => i.joinUrl && store.joinMeeting(i.joinUrl)}>
+          <button type="button" class="btn-grad join" onclick={() => i.joinUrl && store.joinMeeting(i.joinUrl)}>
             <Icon name="video" size={12} stroke={2.2} />{t('cal.join')}
           </button>
         {/if}
@@ -114,14 +184,14 @@
 
   {#if notices.length}
     <div class="sec">
-      <span class="sh">
+      <span class="sh" out:fade|global={{ duration: 160, delay: clearing ? Math.max(0, clearCount - 1) * STAGGER + 260 : 0 }}>
         <span class="tag">{t('notif.title')}</span>
-        <button type="button" class="clear" onclick={() => store.clearNotices()}>{t('notif.clear')}</button>
+        <button type="button" class="clear" onclick={clearAll}>{t('notif.clear')}</button>
       </span>
-      {#each notices as n (n.id)}
-        <div class="item">
+      {#each notices as n, i (n.id)}
+        <div class="item" out:noticeOut|global={{ delay: clearing ? i * STAGGER : 0 }}>
           <button type="button" class="row nrow" onclick={() => store.openNotice(n)}>
-            <span class="ni {n.source}"><Icon name={NOTICE_ICON[n.source] ?? 'bell'} size={12} stroke={2.2} /></span>
+            <span class="ni {n.source}" style={n.source === 'calendar' ? evVars(n.color) : ''}><Icon name={NOTICE_ICON[n.source] ?? 'bell'} size={12} stroke={2.2} /></span>
             <span class="ttl ellipsis">{n.title}</span>
             <span class="when">{ago(n.at)}</span>
             {#if n.link}<Icon name="ext" size={11} stroke={2.2} />{/if}
@@ -137,6 +207,7 @@
       {/each}
     </div>
   {/if}
+  </div>
 
   {#if timer.active}
     <button type="button" class="mini" onclick={() => store.goPage('timer')}>
@@ -193,6 +264,76 @@
     font: 400 12.5px/1.35 var(--font);
     color: var(--txt2);
   }
+  .agp {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    margin: 5px 0 0 auto;
+    padding: 0 8px 0 9px;
+    border-radius: 12px;
+    background: rgba(45, 212, 191, 0.12);
+    box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.28);
+    color: #99f6e4;
+    font: 600 11.5px/1 var(--font);
+    white-space: nowrap;
+    transition:
+      background 0.16s,
+      transform 0.16s cubic-bezier(0.3, 0.7, 0.4, 1.4);
+  }
+  .cnrow {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 5px;
+  }
+  .cnrow .agp {
+    margin: 0;
+  }
+  .gplate {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+  }
+  .agp.cn.x {
+    padding: 0 10px;
+    background: transparent;
+    color: var(--txt2);
+  }
+  .agp.cn {
+    background: rgba(66, 133, 244, 0.14);
+    box-shadow: inset 0 0 0 1px rgba(66, 133, 244, 0.34);
+    color: #bfd4ff;
+  }
+  .agp.cn:hover:not(:disabled) {
+    background: rgba(66, 133, 244, 0.24);
+  }
+  .agp.cn:disabled {
+    opacity: 0.75;
+    cursor: default;
+  }
+  .agp:hover {
+    background: rgba(45, 212, 191, 0.2);
+  }
+  .agp:active {
+    transform: scale(0.97);
+  }
+  .agp :global(svg:last-child) {
+    color: var(--muted);
+  }
+  .agd {
+    display: flex;
+    gap: 3px;
+  }
+  .agd i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+  }
   .sec {
     display: flex;
     flex-direction: column;
@@ -201,12 +342,32 @@
   .sec .tag {
     padding: 2px 2px 0;
   }
+  /* As tall as its content; when the notch is full it shrinks (and scrolls) instead of
+     leaving empty space behind after notifications are cleared. */
+  .mid {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 0 1 auto;
+    min-height: 0;
+    padding-right: 3px;
+    /* Cleared rows slide out to the right: no sideways scrollbar while they do. */
+    overflow-x: hidden;
+  }
+  .mid .item {
+    flex: none;
+  }
+  .clock,
+  .ph,
+  .mini {
+    flex: none;
+  }
   .item {
     display: flex;
     align-items: center;
     gap: 6px;
-    border-radius: 12px;
-    background: #111115;
+    border-radius: 13px;
+    background: var(--surface);
   }
   .row {
     display: flex;
@@ -219,13 +380,13 @@
     border-radius: 12px;
   }
   .row:hover {
-    background: #16161a;
+    background: var(--surface-hi);
   }
-  .bar {
+  .dot {
     flex: none;
-    width: 3px;
-    height: 26px;
-    border-radius: 2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
   }
   .main {
     display: flex;
@@ -255,20 +416,7 @@
     color: var(--txt2);
   }
   .join {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex: none;
-    height: 26px;
     margin-right: 8px;
-    padding: 0 10px 0 8px;
-    border-radius: 13px;
-    background: var(--green-hi);
-    color: #fff;
-    font: 600 12px/1 var(--font);
-  }
-  .join:hover {
-    background: var(--green);
   }
   .none {
     padding: 6px 2px 2px;
@@ -279,12 +427,12 @@
     align-items: center;
     gap: 10px;
     padding: 7px 8px;
-    border-radius: 12px;
-    background: #111115;
+    border-radius: 13px;
+    background: var(--surface);
     text-align: left;
   }
   button.mini:hover {
-    background: #16161a;
+    background: var(--surface-hi);
   }
   .mi {
     display: grid;
@@ -389,8 +537,8 @@
   }
   .ni.calendar,
   .ni.tasks {
-    background: #0b2233;
-    color: var(--blue-rim);
+    background: var(--ev-halo, #0b2233);
+    color: var(--ev-fg, var(--blue-rim));
   }
   .ni.timer {
     background: var(--teal-fill);

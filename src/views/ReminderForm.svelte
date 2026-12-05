@@ -7,6 +7,7 @@
   import { fmtClockSec } from '../lib/format';
   import { fmtDate, fmtRingIn } from '../lib/i18n';
   import Icon from '../ui/Icon.svelte';
+  import GTasks from '../ui/GTasks.svelte';
   import Keycap from '../ui/Keycap.svelte';
   import AttachSlider from './form/AttachSlider.svelte';
   import DatePop from './form/DatePop.svelte';
@@ -20,6 +21,8 @@
   const left = $derived(due - store.now);
   const empty = $derived(!rf.text.trim());
   const canSave = $derived(!empty);
+  // Only offered while Google (with Tasks on) is connected, or when this reminder already has a copy.
+  const gOk = $derived((store.google.connected && store.settings.tasksEnabled) || rf.google);
   const fallback = $derived(!rf.manual && !empty && store.formParsed().fallback);
 
   let input: HTMLInputElement | undefined = $state();
@@ -147,6 +150,22 @@
       <button type="button" title={t('form.plus1dTip')} onclick={() => store.formAdd(86_400_000)}>{t('form.plus1d')}</button>
     </div>
   </div>
+
+  {#if gOk}
+    <button
+      type="button"
+      class="gsw"
+      class:on={rf.google}
+      role="switch"
+      aria-checked={rf.google}
+      title={t('form.googleHint')}
+      onclick={() => (store.rf.google = !store.rf.google)}
+    >
+      <span class="gi"><GTasks size={14} /></span>
+      <span class="gt">{t('form.google')}</span>
+      <span class="knob"><i></i></span>
+    </button>
+  {/if}
 
   {#if rf.pop === 'date'}
     <div class="indent popwrap" use:reveal><DatePop /></div>
@@ -355,6 +374,72 @@
     width: 1px;
     height: 12px;
     background: #1e4a44;
+  }
+  .gsw {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: calc(100% - 44px);
+    height: 32px;
+    padding: 0 8px 0 6px;
+    margin-left: 44px;
+    border-radius: 11px;
+    background: #0e0e11;
+    box-shadow: inset 0 0 0 1px #26262d;
+    text-align: left;
+    transition:
+      background 0.16s,
+      box-shadow 0.16s;
+  }
+  .gsw:hover {
+    background: #131318;
+  }
+  .gsw.on {
+    background: #0c1a2e;
+    box-shadow: inset 0 0 0 1.5px #4285f4;
+  }
+  .gi {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    background: rgba(66, 133, 244, 0.16);
+    color: #8ab4f8;
+  }
+  .gt {
+    flex: 1;
+    min-width: 0;
+    font: 500 12.5px/1 var(--font);
+    color: #d4d4d8;
+  }
+  .knob {
+    position: relative;
+    flex: none;
+    width: 30px;
+    height: 17px;
+    border-radius: 9px;
+    background: #2e2e36;
+    transition: background 0.16s;
+  }
+  .knob i {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #a1a1aa;
+    transition:
+      transform 0.16s,
+      background 0.16s;
+  }
+  .on .knob {
+    background: #4285f4;
+  }
+  .on .knob i {
+    transform: translateX(13px);
+    background: #fff;
   }
   .up {
     display: flex;

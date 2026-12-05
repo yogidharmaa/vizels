@@ -129,6 +129,7 @@ pub fn settings_save(
         || new.calendar_enabled != old.calendar_enabled
         || new.tasks_enabled != old.tasks_enabled
         || new.calendar_ids != old.calendar_ids
+        || new.show_holidays != old.show_holidays
         || new.follow_google_reminders != old.follow_google_reminders
         || new.calendar_lead_minutes != old.calendar_lead_minutes;
     if google_changed {
@@ -278,6 +279,12 @@ pub fn reminder_update(
     reminders::update(&app, id, &title, due_at, &repeat, &attachments)
 }
 
+/// Form: send the reminder to Google Tasks (`on`) or take it back out.
+#[tauri::command]
+pub async fn reminder_google(app: AppHandle, id: i64, on: bool) -> Result<(), String> {
+    reminders::google_sync(&app, id, on).await
+}
+
 #[tauri::command]
 pub fn reminder_delete(app: AppHandle, id: i64) -> Result<(), String> {
     reminders::delete(&app, id)
@@ -406,9 +413,103 @@ pub fn google_data(app: AppHandle) -> GoogleData {
     google::data(&app)
 }
 
+/// Agenda → another week / month: events of `[from, to)` (ms), read on demand.
+#[tauri::command]
+pub async fn google_events_range(
+    app: AppHandle,
+    from: i64,
+    to: i64,
+) -> Result<Vec<google::CalEvent>, String> {
+    google::events_range(&app, from, to).await
+}
+
+/// Panel: tick a Google task off (`done`) or back on.
+#[tauri::command]
+pub async fn google_task_done(
+    app: AppHandle,
+    list_id: String,
+    task_id: String,
+    done: bool,
+) -> Result<(), String> {
+    google::task_set_done(&app, &list_id, &task_id, done).await
+}
+
+/// Panel: add a Google task (`due` = local day `YYYY-MM-DD`, optional).
+#[tauri::command]
+pub async fn google_task_add(
+    app: AppHandle,
+    title: String,
+    due: Option<String>,
+    list_id: Option<String>,
+    notes: Option<String>,
+) -> Result<google::TaskItem, String> {
+    google::task_add(&app, &title, due.as_deref(), list_id.as_deref(), notes.as_deref()).await
+}
+
+/// Panel: edit a task (`due` None clears the date).
+#[tauri::command]
+pub async fn google_task_update(
+    app: AppHandle,
+    list_id: String,
+    task_id: String,
+    title: String,
+    due: Option<String>,
+    notes: String,
+) -> Result<(), String> {
+    google::task_update(&app, &list_id, &task_id, &title, due.as_deref(), &notes).await
+}
+
+/// Panel: delete a task.
+#[tauri::command]
+pub async fn google_task_delete(app: AppHandle, list_id: String, task_id: String) -> Result<(), String> {
+    google::task_remove(&app, &list_id, &task_id).await
+}
+
+/// Panel: tasks finished in the last two weeks.
+#[tauri::command]
+pub async fn google_tasks_done(app: AppHandle) -> Result<Vec<google::TaskItem>, String> {
+    google::tasks_done(&app).await
+}
+
+/// Panel: add a Calendar event (`calendar_id` None = primary).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn google_event_add(
+    app: AppHandle,
+    calendar_id: Option<String>,
+    title: String,
+    start: i64,
+    end: i64,
+    all_day: bool,
+    location: Option<String>,
+    description: Option<String>,
+    color: Option<String>,
+    reminders: Option<Vec<i64>>,
+) -> Result<google::CalEvent, String> {
+    google::event_add(
+        &app,
+        calendar_id.as_deref(),
+        &title,
+        start,
+        end,
+        all_day,
+        location.as_deref(),
+        description.as_deref(),
+        color.as_deref(),
+        reminders.as_deref(),
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn google_connect(app: AppHandle) -> Result<GoogleStatus, String> {
     google::connect(app).await
+}
+
+/// "Batal" while the sign-in waits for the browser (tab closed, changed mind).
+#[tauri::command]
+pub fn google_connect_cancel(app: AppHandle) {
+    google::cancel_connect(&app);
 }
 
 #[tauri::command]

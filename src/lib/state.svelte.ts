@@ -3,14 +3,17 @@
 //   compact ⇄ expanded (dot-scroll pages; hover = peek, click = pin) → full / settings,
 //   reminder form (+ drag & drop onto the notch), transient toast / alert with
 //   return view, confirm, welcome, splash, exit.
+import { untrack } from 'svelte';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { api, on, type MediaAction } from './ipc';
 import type {
   Activity,
+  AmbientId,
   Anchor,
   Attachment,
   AttachmentDraft,
   GoogleData,
+  TaskItem,
   GoogleStatus,
   Lang,
   LyricsData,
@@ -55,12 +58,14 @@ import {
   maxHeight,
 } from './sizes';
 import { FONT_BODY_B, FONT_COMPACT, FONT_MONO, FONT_SMALL, textWidth } from './measure';
+import { ambientAt } from './ambient';
 import { clamp, fmtClock, fmtSpeed, fmtTimer, fmtTotal, speedParts } from './format';
+import { normHex } from './evcolor';
 import { parseQuickAdd } from './quickadd';
 import { renderReportPng } from './report-png';
 import { lineAt, parseLrc, type LrcLine } from './lyrics';
 import { isExecutable, sameTarget } from './attach';
-import { fetchWeather, forgetAutoPlace, geocode, locateAuto, type WeatherNow } from './weather';
+import { fetchWeather, forgetAutoPlace, geocode, locateAuto, weatherLabel, type WeatherNow } from './weather';
 
 export const DEFAULT_SETTINGS: Settings = {
   language: 'id',
@@ -101,6 +106,7 @@ export const DEFAULT_SETTINGS: Settings = {
   calendarIds: [],
   followGoogleReminders: true,
   showPastEvents: false,
+  showHolidays: true,
   joinButton: true,
   joinLeadMinutes: 5,
   mediaEnabled: true,
@@ -110,6 +116,10 @@ export const DEFAULT_SETTINGS: Settings = {
   lyricsInNotch: true,
   lyricsFolder: '',
   lyricsOffsetMs: 0,
+  mediaRotate: true,
+  mediaRotateSec: 30,
+  mediaRotateHoldSec: 6,
+  mediaRotateItems: ['song', 'clock', 'agenda', 'weather'],
 };
 
 const EMPTY_TICK: SpeedTick = {
@@ -152,6 +162,8 @@ export interface NoticeItem {
   /** Meeting / event link (calendar), opened on click. */
   link: string | null;
   page: PageId;
+  /** The event's colour (calendar notices); entries logged by older versions have none. */
+  color?: string | null;
 }
 
 const NOTICE_MAX = 30;
@@ -161,7 +173,8 @@ function loadNotices(): NoticeItem[] {
   try {
     const raw = localStorage.getItem(NOTICE_STORE);
     const list = raw ? (JSON.parse(raw) as NoticeItem[]) : [];
-    return Array.isArray(list) ? list.slice(0, NOTICE_MAX) : [];
+    // Speed warnings are notch pop-ups only; older versions also logged them here.
+    return Array.isArray(list) ? list.filter((n) => n.source !== 'speed').slice(0, NOTICE_MAX) : [];
   } catch {
     return [];
   }
@@ -188,6 +201,8 @@ export interface ToastData {
   kind: ToastKind;
   /** Hovering the toast opens this page (J2). */
   page: PageId | null;
+  /** Tints the check disc (an event shows the colour it was given). */
+  color?: string | null;
 }
 
 export interface ConfirmData {
@@ -231,6 +246,8 @@ export interface ReminderForm {
   pop: FormPop | null;
   /** Shown under the attachments (duplicate, too many…). */
   note: string;
+  /** Also send this reminder to Google Tasks (date only; time + links go in the notes). */
+  google: boolean;
 }
 
 /** What the resting notch shows. */
@@ -297,6 +314,7 @@ function emptyForm(now: number): ReminderForm {
     shake: 0,
     pop: null,
     note: '',
+    google: false,
   };
 }
 
@@ -337,7 +355,7 @@ class Store {
     lastSync: null,
     error: null,
   });
-  gdata = $state.raw<GoogleData>({ events: [], tasks: [], calendars: [] });
+  gdata = $state.raw<GoogleData>({ events: [], tasks: [], calendars: [], taskLists: [] });
   report = $state.raw<UsageReport | null>(null);
   timer = $state.raw<TimerView>(EMPTY_TIMER);
   art = $state.raw<MediaArt>({ key: '', url: null });
@@ -412,7 +430,11 @@ class Store {
   private leaveTimer: ReturnType<typeof setTimeout> | undefined;
   private blurTimer: ReturnType<typeof setTimeout> | undefined;
   private hoverSuppressed = false;
-  private holds = 0;
+  private holds = $state(0);
+  /** Unsaved input (a half-filled event, an edited task): outlives the cursor leaving, the window losing focus and pop-ups. */
+  private drafts = $state(0);
+  /** "Discard changes?" cards of the Agenda that are up: the notch takes the shape of a confirm card. */
+  private asks = $state(0);
   private dialogOpen = false;
   private peeker = new Peeker();
   private fineUsers = 0;
@@ -483,6 +505,53 @@ class Store {
     if (this.tucked && kind !== 'due' && kind !== 'countdown') return 'tucked';
     return kind;
   });
+  // ---- resting notch while a song plays without a lyric line: the song, then other widgets in turn
+  /** Start of the current rotation (fold back to the resting notch). A new song does NOT restart it:
+   *  the new title waits for the song's turn instead of cutting in on the widget being shown. */
+  rotEpoch = $state(Date.now());
+  /** Widgets that have something to show right now, in the user's order (`song` always). */
+  ambientSlots = $derived.by((): AmbientId[] => {
+    const s = this.settings;
+    if (!s.mediaRotate) return ['song'];
+    const out = s.mediaRotateItems.filter((id) => {
+      if (id === 'agenda') return !!this.faceNext;
+      if (id === 'weather') return s.weatherEnabled && !!this.weather;
+      return true;
+    });
+    if (!out.includes('song')) out.unshift('song');
+    return out;
+  });
+  /** Which widget the resting notch shows now (always `song` unless a song plays with no lyric line). */
+  ambientSlot = $derived.by((): AmbientId => {
+    if (this.compactKind !== 'media' || this.compactLyric() !== null) return 'song';
+    return ambientAt(this.ambientSlots, this.settings.mediaRotateSec * 1000, this.settings.mediaRotateHoldSec * 1000, this.now - this.rotEpoch);
+  });
+
+  /** The text a widget shows in the resting notch (also what its width is measured from). */
+  ambientText(id: AmbientId): string {
+    switch (id) {
+      case 'clock':
+        return `${fmtClock(this.now)} · ${fmtDateTiny(this.lang, this.now)}`;
+      case 'weather': {
+        const w = this.weather;
+        return w ? `${w.temp}° ${weatherLabel(w.code, this.lang)} · ${clip(w.place || this.t('wx.here'), 18)}` : '';
+      }
+      case 'agenda': {
+        const n = this.faceNext;
+        return n ? `${clip(n.title, 22)} ${fmtWhen(this.lang, n.at, this.now)}` : '';
+      }
+      case 'speed': {
+        const d = speedParts(this.tick.down);
+        const u = speedParts(this.tick.up);
+        return `↓ ${d[0]} ${d[1]}  ↑ ${u[0]} ${u[1]}`;
+      }
+      case 'today':
+        return this.t('face.today', { v: fmtTotal(this.tick.todayRecv + this.tick.todaySent) });
+      default:
+        return this.media?.title ?? '';
+    }
+  }
+
   /** The resting notch shows a button (Join) and must take clicks right away. */
   compactAction = $derived(this.compactKind === 'countdown' && !!this.primary?.actions.includes('join'));
 
@@ -541,7 +610,7 @@ class Store {
         });
       }
     }
-    return out.sort((a, b) => a.at - b.at).slice(0, 6);
+    return out.sort((a, b) => a.at - b.at).slice(0, 30);
   });
 
   lyricLines = $derived.by((): LrcLine[] =>
@@ -747,13 +816,51 @@ class Store {
 
   /** Work in progress keeps the notch open (forms, unsaved settings, dialogs, drags). */
   private busy(): boolean {
-    return this.dialogOpen || this.holds > 0 || this.lyricsAsk || (this.view === 'settings' && this.dirty);
+    return this.dialogOpen || this.holds > 0 || this.drafts > 0 || this.lyricsAsk || (this.view === 'settings' && this.dirty);
   }
 
   /** A component keeps the notch open while the user drags (seek bar, volume, shortcut recorder). */
   hold(on: boolean) {
-    this.holds = Math.max(0, this.holds + (on ? 1 : -1));
-    if (!on && !this.pointerInside) this.armLeave();
+    // Called from component effects: reading the counter must not make the effect depend on it
+    // (it would re-run on its own write and flicker the count through 0).
+    untrack(() => {
+      this.holds = Math.max(0, this.holds + (on ? 1 : -1));
+      if (!on && !this.pointerInside) this.armLeave();
+    });
+  }
+
+  /**
+   * A form, an editor or a drag is open: pages cannot be turned (arrows, dots, wheel, ← →) until
+   * it is closed, so the work in front of the user can never slip away.
+   */
+  setAsk(on: boolean) {
+    untrack(() => (this.asks = Math.max(0, this.asks + (on ? 1 : -1))));
+  }
+
+  get navLocked(): boolean {
+    return this.holds > 0 || this.drafts > 0;
+  }
+
+  /**
+   * Unsaved input in the Agenda (like a dirty Reminders form): the notch stays open even when
+   * the cursor leaves or another window takes focus, and alerts wait in line instead of
+   * replacing the page — the draft would be lost.
+   */
+  draft(on: boolean) {
+    // Runs inside component effects: untracked, or the effect would depend on the counter it
+    // writes, re-run itself and flicker it through 0 (which let a queued alert through).
+    untrack(() => {
+      this.drafts = Math.max(0, this.drafts + (on ? 1 : -1));
+      if (on) return;
+      if (!this.drafts) {
+        // What arrived while the draft was open is shown now, once, and the notch returns to the page.
+        const held = this.deferredToast;
+        this.deferredToast = null;
+        if (held) this.toast(...held);
+        else this.pumpPopups();
+      }
+      if (!this.pointerInside) this.armLeave();
+    });
   }
 
   private onVisible(onNow: boolean) {
@@ -799,7 +906,11 @@ class Store {
     this.peek = peek && v === 'expanded';
     if (v === this.view) return;
     // Folded away: nothing can still be holding the notch open.
-    if (v === 'compact') this.holds = 0;
+    if (v === 'compact') {
+      this.holds = 0;
+      this.drafts = 0;
+      this.rotEpoch = Date.now(); // the resting notch starts a rotation with the song
+    }
     this.view = v;
   }
 
@@ -833,7 +944,7 @@ class Store {
   /** Dot scroll: previous / next page; past the last page comes the first again. */
   stepPage(dir: 1 | -1): boolean {
     const list = this.pages;
-    if (list.length < 2) return false;
+    if (list.length < 2 || this.navLocked) return false;
     const i = Math.max(0, list.indexOf(this.activePage));
     this.goPage(list[(i + dir + list.length) % list.length]);
     this.pageDir = dir;
@@ -898,6 +1009,8 @@ class Store {
         this.setView('expanded');
         break;
       case 'expanded':
+        // A form / editor is open (it handles Esc itself): never fold the notch under it.
+        if (this.navLocked) break;
         this.collapse();
         break;
       case 'form':
@@ -922,6 +1035,8 @@ class Store {
     if (this.dialogOpen) return;
     this.blurTimer = setTimeout(() => {
       if (this.dialogOpen || document.hasFocus()) return;
+      // Unsaved input: stay (the Reminders form does the same while it is dirty).
+      if (this.view === 'expanded' && this.drafts > 0) return;
       if ((this.view === 'expanded' && !this.peek) || this.view === 'full') this.collapse(false);
       else if (this.view === 'settings' && !this.dirty) this.collapse(false);
       else if (this.view === 'form' && !this.formDirty()) this.closeForm();
@@ -930,10 +1045,24 @@ class Store {
 
   // ====================================================== transients
 
-  toast(title: string, sub = '', kind: ToastKind = 'success', ms = 2600, page: PageId | null = null) {
+  /** The latest toast that came while an Agenda draft was open (showing it would unmount the draft). */
+  private deferredToast: [string, string, ToastKind, number, PageId | null, string | null] | null = null;
+
+  toast(
+    title: string,
+    sub = '',
+    kind: ToastKind = 'success',
+    ms = 2600,
+    page: PageId | null = null,
+    color: string | null = null,
+  ) {
     if (!this.ready || HOLD_POPUPS.includes(this.view) || this.view === 'alert') return;
+    if (this.drafts > 0 && this.view === 'expanded') {
+      this.deferredToast = [title, sub, kind, ms, page, color];
+      return;
+    }
     this.rememberReturn();
-    this.toastData = { title: clip(title, 44), sub: clip(sub, 52), kind, page };
+    this.toastData = { title: clip(title, 44), sub: clip(sub, 52), kind, page, color: normHex(color) };
     this.toastSeq++;
     this.setView('toast');
     this.armTransient(ms);
@@ -991,6 +1120,8 @@ class Store {
 
   pumpPopups() {
     if (!this.ready || HOLD_POPUPS.includes(this.view)) return;
+    // Unsaved input in the Agenda: alerts wait in line until it is saved or discarded.
+    if (this.drafts > 0 && this.view === 'expanded') return;
     const now = Date.now();
     this.queue = this.queue.filter((id) => {
       const a = this.activities[id];
@@ -1018,7 +1149,7 @@ class Store {
     }
     if (action === 'settings') {
       api.activityAction(a.id, 'dismiss').catch(() => {});
-      this.enterSettings('calendar');
+      this.enterSettings('general');
       return;
     }
     if (this.view === 'alert' && this.alertId === a.id) this.dismissTransient();
@@ -1119,9 +1250,12 @@ class Store {
         return fitWidth(6 + 22 + 8 + textWidth(this.timerLabel(), FONT_COMPACT) + 12 + label(this.compactLabel(p)) + 14, 160, 240);
       }
       case 'media': {
-        const text = this.compactLyric() ?? this.media?.title ?? '';
-        // padding 18 · cover 18 · gap 10 · title · gap 10 · equalizer 14 · padding 18
-        return fitWidth(18 + 18 + 10 + textWidth(text, FONT_COMPACT) + 10 + 14 + 18, 190, COMPACT_MAX);
+        const slot = this.ambientSlot;
+        const text = slot !== 'song' ? this.ambientText(slot) : (this.compactLyric() ?? this.media?.title ?? '');
+        // padding 14 + 16 · gap 8 · equalizer 14, then the pane: a lead (cover / icon / dot, + its gap) and the text.
+        // The clock has no lead but its bigger time, divider and caps weekday need a little extra.
+        const lead = slot === 'clock' ? 8 : slot === 'speed' ? 0 : slot === 'agenda' ? 14 : 26;
+        return fitWidth(52 + lead + textWidth(text, FONT_COMPACT) + 6, 190, COMPACT_MAX);
       }
       default:
         return COMPACT_MIN;
@@ -1157,6 +1291,8 @@ class Store {
       return { w: fitWidth(54 + tw + 24 + vw + 22, 260, 420), h: 58, r: 26 };
     }
     if (v === 'drop') return this.dropSize;
+    // The Agenda's discard card: the notch morphs into the same card the Reminders form uses.
+    if (v === 'expanded' && this.asks > 0) return VIEW_SIZES.confirm;
     if (MEASURED.includes(v)) {
       const h = this.measured[v];
       return { ...base, h: h ? clamp(h, 40, maxHeight(v)) : base.h };
@@ -1464,6 +1600,7 @@ class Store {
       f.dueAt = edit.snoozedUntil ?? edit.dueAt;
       f.repeat = edit.repeat;
       f.manual = true;
+      f.google = !!edit.gtaskId;
       f.files = edit.attachments.map((a) => ({
         key: fileKey(),
         id: a.id,
@@ -1489,6 +1626,7 @@ class Store {
       due: this.rf.manual ? this.rf.dueAt : null,
       repeat: this.rf.manual ? this.rf.repeat : null,
       files: this.rf.files.map((f) => `${f.kind}:${f.target}`),
+      google: this.rf.google,
     };
   }
 
@@ -1638,14 +1776,19 @@ class Store {
       id: f.id ?? null,
     }));
     const editing = this.rf.editingId;
+    const google = this.rf.google;
+    const wasSynced = editing != null && !!this.reminders.find((r) => r.id === editing)?.gtaskId;
+    let savedId = editing;
     try {
       if (editing != null) await api.reminderUpdate(editing, title, due, repeat, files);
-      else await api.reminderAdd(title, due, repeat, files);
+      else savedId = (await api.reminderAdd(title, due, repeat, files)).id;
     } catch (e) {
       this.fail(e);
       return false;
     }
     this.closeForm();
+    // Google Tasks copy: after the form is gone, so saving never waits on the network.
+    if (savedId != null && (google || wasSynced)) void this.syncReminderToGoogle(savedId, google);
     this.toast(
       this.t(editing != null ? 'rem.updated' : 'rem.saved'),
       `${title} · ${fmtDue(this.lang, due, Date.now())}`,
@@ -1707,8 +1850,15 @@ class Store {
       this.google = s;
       if (s.connected) this.toast(this.t('toast.googleConnected'), s.email ?? '', 'success', 3000, 'calendar');
     } catch (e) {
-      this.toast(this.t('toast.error'), googleErrorText(this.lang, errText(e)), 'warning', 4200);
+      const code = errText(e);
+      if (code === 'cancelled') return; // the user stopped waiting: nothing to report
+      this.toast(this.t('toast.error'), googleErrorText(this.lang, code), 'warning', 4200);
     }
+  }
+
+  /** "Batal" while waiting for the browser (closing its tab tells Vizels nothing). */
+  cancelConnectGoogle() {
+    api.googleConnectCancel().catch(() => {});
   }
 
   askDisconnectGoogle() {
@@ -1725,11 +1875,22 @@ class Store {
   private async disconnectGoogle() {
     try {
       this.google = await api.googleDisconnect();
-      this.gdata = { events: [], tasks: [], calendars: [] };
+      this.gdata = { events: [], tasks: [], calendars: [], taskLists: [] };
       this.toast(this.t('toast.googleDisconnected'), '', 'info');
     } catch (e) {
       this.fail(e);
     }
+  }
+
+  /** Beranda's refresh: Google (when connected), reminders and the weather in one go. */
+  refreshing = $state(false);
+  refreshAll() {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    if (this.google.connected) api.googleSyncNow(true).catch((e) => this.fail(e));
+    void this.refreshReminders();
+    void this.refreshWeather();
+    setTimeout(() => (this.refreshing = false), 1400);
   }
 
   syncGoogle() {
@@ -1737,6 +1898,125 @@ class Store {
     this.syncing = true;
     api.googleSyncNow(true).catch((e) => this.fail(e));
     setTimeout(() => (this.syncing = false), 1400);
+  }
+
+  /** The stored Google sign-in predates the Tasks write permission. */
+  taskScopeMissing = $state(false);
+
+  /** Ticks a Google task off. Resolves false (and tells the user why) when Google says no. */
+  async completeTask(task: TaskItem): Promise<boolean> {
+    try {
+      await api.googleTaskDone(task.listId, task.id, true);
+      return true;
+    } catch (e) {
+      this.taskFailed(e);
+      return false;
+    }
+  }
+
+  /** Adds a Google task due on `due` (local `YYYY-MM-DD`), in `listId` (default list when null). */
+  async addTask(title: string, due: string | null, listId: string | null = null, notes: string | null = null): Promise<boolean> {
+    try {
+      await api.googleTaskAdd(title, due, listId, notes);
+      return true;
+    } catch (e) {
+      this.taskFailed(e);
+      return false;
+    }
+  }
+
+  /** Saves an edited task (`due` null = no date). */
+  async updateTask(task: TaskItem, title: string, due: string | null, notes: string): Promise<boolean> {
+    try {
+      await api.googleTaskUpdate(task.listId, task.id, title, due, notes);
+      this.toast(this.t('task.updated'), title, 'success', 2600, 'calendar');
+      return true;
+    } catch (e) {
+      this.taskFailed(e);
+      return false;
+    }
+  }
+
+  async deleteTask(task: TaskItem): Promise<boolean> {
+    try {
+      await api.googleTaskDelete(task.listId, task.id);
+      this.toast(this.t('task.deleted'), task.title, 'success', 2600, 'calendar');
+      return true;
+    } catch (e) {
+      this.taskFailed(e);
+      return false;
+    }
+  }
+
+  /** Recently finished tasks (read when the "Done" section is opened). */
+  async loadDoneTasks(): Promise<TaskItem[] | null> {
+    try {
+      return await api.googleTasksDone();
+    } catch (e) {
+      this.taskFailed(e);
+      return null;
+    }
+  }
+
+  /** Puts a finished task back on the list. */
+  async undoTask(task: TaskItem): Promise<boolean> {
+    try {
+      await api.googleTaskDone(task.listId, task.id, false);
+      api.googleSyncNow(true).catch(() => {});
+      return true;
+    } catch (e) {
+      this.taskFailed(e);
+      return false;
+    }
+  }
+
+  /** Creates a Calendar event; the permission may be missing on an older sign-in. */
+  async addEvent(
+    calendarId: string | null,
+    title: string,
+    start: number,
+    end: number,
+    allDay: boolean,
+    location: string | null,
+    description: string | null,
+    color: string | null = null,
+    reminders: number[] | null = null,
+  ): Promise<boolean> {
+    try {
+      await api.googleEventAdd(calendarId, title, start, end, allDay, location, description, color, reminders);
+      return true;
+    } catch (e) {
+      this.taskFailed(e);
+      return false;
+    }
+  }
+
+  /** Creates / updates / removes the Google Tasks copy of a saved reminder. */
+  private async syncReminderToGoogle(id: number, on: boolean) {
+    try {
+      await api.reminderGoogle(id, on);
+    } catch (e) {
+      const code = errText(e);
+      if (code === 'scope') this.taskScopeMissing = true;
+      this.toast(this.t('rem.googleFail'), googleErrorText(this.lang, code), 'warning', 4200);
+    }
+  }
+
+  private taskFailed(e: unknown) {
+    const code = errText(e);
+    if (code === 'scope') this.taskScopeMissing = true;
+    else this.toast(this.t('task.failed'), googleErrorText(this.lang, code), 'warning', 3600);
+  }
+
+  /** Disconnect + connect again, to grant the Tasks permission to an old sign-in. */
+  async reconnectGoogle() {
+    try {
+      await api.googleDisconnect();
+      await this.connectGoogle();
+      if (this.google.connected) this.taskScopeMissing = false;
+    } catch (e) {
+      this.fail(e);
+    }
   }
 
   joinMeeting(url: string) {
@@ -1788,16 +2068,18 @@ class Store {
   // ====================================================== notification history
 
   private logNotice(a: Activity, key: string) {
+    if (a.source === 'speed') return; // the notch warning is enough: no log entry
     if (this.notices.some((n) => n.key === key)) return;
     const link = a.source === 'calendar' ? (str(a.data?.joinUrl) ?? str(a.data?.link)) : null;
     const item: NoticeItem = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       key,
       source: a.source,
-      title: a.source === 'speed' ? this.speedAlertText(a).title : a.title,
+      title: a.title,
       at: Date.now(),
       link,
       page: pageOf(a),
+      color: a.source === 'calendar' ? normHex(str(a.data?.color)) : null,
     };
     this.notices = [item, ...this.notices].slice(0, NOTICE_MAX);
     saveNotices(this.notices);

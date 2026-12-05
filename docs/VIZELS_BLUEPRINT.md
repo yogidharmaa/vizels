@@ -1,7 +1,7 @@
 # Vizels 1.0.6 — Blueprint
 
 **Vizels** (*Visor* + *Bezels*) — notch serbaguna untuk Windows: pengingat dengan lampiran, Google Calendar &
-Tasks (hanya baca) dengan tombol Gabung rapat, media + lirik opsional, Timer/Pomodoro, dan monitor internet.
+Tasks (baca + centang/tambah) dengan tombol Gabung rapat, media + lirik opsional, Timer/Pomodoro, dan monitor internet.
 Penerus Island V.4.0 / NetSpeed Monitor V.3. Stack: **Tauri 2.13 + Svelte 5 (TypeScript) + Rust**.
 Tagline: "Tersembunyi di atas, siap saat dibutuhkan." Identifier `com.yogidharma.vizels`, exe `vizels.exe`, versi 1.0.6.
 
@@ -74,8 +74,8 @@ kanvas, daftar perbaikan 1.0.1, dan riwayat.
 - `attachments.rs` — referensi saja (maks 20 per pengingat): `inspect`, `resolve` (cari ulang lewat ID file NTFS),
   `open` (konfirmasi untuk file eksekusi), `reveal` (`explorer /select`), `relink`, `remove`.
 - `timer.rs` — Timer & Pomodoro di Rust (loop 500 ms); selesai → aktivitas `timer:done:{seq}` (95, pop-up) + notifikasi.
-- `google.rs` — OAuth PKCE S256 + loopback; scope `openid email calendar.events.readonly
-  calendar.calendarlist.readonly tasks.readonly`; token di Credential Manager `Vizels/google-refresh-token`;
+- `google.rs` — OAuth PKCE S256 + loopback; scope `openid email calendar.events
+  calendar.calendarlist.readonly tasks`; token di Credential Manager `Vizels/google-refresh-token`;
   client bawaan dari `.env` saat build (`VIZELS_GOOGLE_CLIENT_ID/SECRET` via `build.rs` → `option_env!`), client manual
   di Pengaturan menimpanya; sinkron tiap 60 dtk + `google_sync_now(force)` (data > 30 dtk dianggap basi) + deteksi
   bangun dari sleep; backoff ≤ 300 dtk; kalender terpilih (kosong = primary), jendela hari ini 00:00 … +8 hari;
@@ -157,6 +157,51 @@ Tidak ada yang mengklaim → wajah default (kiri/kanan bisa diatur: jam + tangga
 - **Menutup sendiri:** kursor keluar ≥ 450 ms (`LEAVE_MS`) → halaman / laporan / pengaturan terlipat, **kecuali** sibuk:
   form, konfirmasi, pengaturan yang belum disimpan, dialog file, kartu persetujuan lirik, atau `store.hold()` aktif
   (geser seek/volume, rekam shortcut). Klik latar halaman tidak lagi melipat (Esc / klik kanan / kursor pergi).
+  **Draft Agenda (5 Des 2026):** form acara/tugas dan editor tugas yang sudah berisi perubahan memanggil `store.draft(true)`
+  (bukan sekadar `hold`): notch tetap terbuka saat kursor pergi **dan saat jendela kehilangan fokus** (`onBlur` dulu
+  melipat halaman walau `hold` aktif → draft hilang), dan popup/alert menunggu di antrean (`pumpPopups` ditahan) sampai
+  draft disimpan/dibuang — sama seperti form Pengingat yang kotor. Form kosong tetap melipat seperti biasa.
+  **Notif tidak boleh merusak draf (5 Des 2026):** (1) `hold/draft/setAsk` memakai `untrack` — dulu `$effect` form
+  membaca penghitung yang ditulisnya sendiri, sehingga `drafts` berkedip lewat 0 dan alert yang antre lolos
+  (`draft(false)` → `pumpPopups`) lalu membongkar form; (2) toast yang datang saat draf terbuka ditunda
+  (`deferredToast`) dan tampil sekali ketika draf selesai; (3) jaring pengaman: isi form Agenda disalin ke variabel
+  modul `resume` (Composer.svelte) selama kotor, dan `Calendar` membukanya lagi bila halaman sempat dibongkar
+  (alert/toast/apa pun) — hanya `finish()` yang melupakannya. Alert sendiri tetap menunggu seperti form Pengingat.
+  **Kartu buang-perubahan:** `src/ui/DiscardPrompt.svelte` memanggil `store.setAsk(true)` → `computeSize()` memakai ukuran
+  `confirm`, jadi notch bermorf (pegas) seperti konfirmasi Pengingat. Kartu berukuran tetap (`VIEW_SIZES.confirm`) menempel
+  di atas, di dalam latar hitam (`veilIn`: langsung menutup; `veilOut`: bertahan 140 ms sampai notch hampir kembali) —
+  jadi notch menyusut mengelilingi kartu, bukan memencetnya; kartu sendiri `contentIn/contentOut` (delay 120 ms).
+  `setAsk(false)` dipanggil di `onoutrostart` supaya notch langsung membesar, bukan menunggu fade-out. Esc = tetap
+  mengedit, Enter = buang. Fokus dikembalikan ke elemen sebelumnya saat kartu ditutup (kalau tidak, Esc berikutnya
+  jatuh ke handler window → `back()` → ke Beranda). `back()` juga mengabaikan Esc selama `navLocked` (form/draft terbuka).
+- **Hapus notifikasi (5 Des 2026):** baris di Beranda keluar lewat `noticeOut` (transitions.ts, `|global` supaya tetap
+  jalan saat seluruh blok hilang): geser ke kanan + pudar (62% waktu), lalu tinggi barisnya menutup supaya baris di
+  bawah naik. "Hapus semua" menumpuk jeda 55 ms per baris dari atas; judul bagian memudar paling akhir. `.mid`
+  `overflow-x: hidden` agar baris yang bergeser tidak memunculkan scrollbar samping.
+- **Login Google (5 Des 2026):** tombolnya ada di Pengaturan → **Umum** → "Akun Google" (bukan tab Kalender; tab
+  Kalender hanya menunjuk ke sana bila belum masuk) dan di Beranda sebagai pil biru **Hubungkan Google** (logo G
+  empat warna `GoogleG.svelte` di atas pelat putih) selama belum terhubung. Menunggu browser bisa dibatalkan: tombol
+  **Batal** → `google_connect_cancel` → `CONNECT_CANCEL` (AtomicBool, dicek tiap 100 ms oleh `wait_for_code`) →
+  `Err("cancelled")` yang tidak dianggap galat (tanpa pesan merah). Menutup tab browser tidak terdeteksi, jadi
+  Batal-lah jalan keluarnya (batas waktu tetap 4 menit).
+- **Notch kecil saat musik tanpa lirik (5 Des 2026):** `ambientSlot` (state.svelte.ts, `ambientAt` di lib/ambient.ts)
+  memutar lagu → widget lain: lagu tampil `mediaRotateSec` (default 30 dtk), tiap widget lain `mediaRotateHoldSec`
+  (default 6 dtk, bisa diatur di Tampilan), urutan = `mediaRotateItems` (song, clock, agenda, weather, speed, today; `song` selalu ada).
+  Agenda/cuaca dilewati bila kosong. Rotasi mulai dari lagu saat notch kembali melipat (`rotEpoch`); lagu baru TIDAK mereset rotasi:
+  info lagu baru menunggu gilirannya supaya widget yang sedang tampil tidak tertimpa mendadak.
+  Tidak berputar bila ada baris lirik di notch. Ganti widget = keluar ke atas, masuk dari bawah (`slotIn/slotOut`),
+  equalizer tetap; lebar notch ikut isi (`compactWidth('media')`). Pengaturan: Tampilan → "Notch saat musik diputar".
+- **Warna acara (5 Des 2026):** palet 24 warna Google Calendar di `src/lib/evcolor.ts` (hex diambil dari tangkapan
+  layar pemilih Google; nama dari daftar user, "Cherry" dan "Cornflower" ditambah karena tidak ada di daftar).
+  Google API hanya menerima 11 `colorId` → warna terdekat dikirim sebagai `colorId` (`nearest_color_id`, jarak redmean),
+  warna persis disimpan di SQLite tabel `event_colors` (id acara → `#RRGGBB`, dibuang setelah 2 tahun) dan dimuat ke
+  `GoogleState.event_colors`. Warna efektif `CalEvent.color` = pilihan lokal → `colorId` Google (hex modern) → warna
+  kalender. Dipakai di titik hari, baris acara, kartu "Up next", Beranda, notch kecil, popup, daftar notifikasi, toast.
+  Komponen mewarisi lewat `evVars()` (`--ev`, `--ev-ink`, `--ev-halo`, `--ev-fg`).
+- **Pengingat acara (5 Des 2026):** form acara punya daftar pengingat (jumlah + menit/jam/hari/minggu, maks 5 dan 4 minggu
+  = batas Google) yang dikirim sebagai `reminders.overrides` (popup). Awalnya diisi `defaultReminders` kalender (atau
+  `calendarLeadMinutes`); tidak disentuh → dikirim `null` (default Google). Alert notch sudah mengikuti pengingat tiap acara
+  (`follow_google_reminders`); acara seharian tidak punya pengingat (notch tidak mengingatkan acara seharian).
 - **Shortcut:** Ctrl+Alt+R pengingat baru; bisa direkam ulang di Pengaturan (shortcut global dilepas selama merekam;
   gagal daftar → peringatan di baris itu, bukan toast).
 - **Navigasi:** scroll / ‹ › / ←→ pindah halaman; setelah halaman terakhir kembali ke yang pertama (dan sebaliknya).

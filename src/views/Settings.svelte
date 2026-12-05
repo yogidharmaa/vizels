@@ -14,8 +14,8 @@
     FaceRight,
     Lang,
     LyricsSource,
+    AmbientId,
     PageId,
-    Position,
     Settings,
     SpeedUnit,
   } from '../lib/types';
@@ -33,7 +33,15 @@
   type ShortcutKey = 'shortcutQuick';
 
   const TABS: Tab[] = ['general', 'look', 'reminders', 'calendar', 'media', 'speed'];
-  const POSITIONS: Position[] = ['top', 'top-float', 'top-right', 'bottom', 'free'];
+  const AMBIENT_ALL: AmbientId[] = ['song', 'clock', 'agenda', 'weather', 'speed', 'today'];
+  const AMBIENT_ICON: Record<AmbientId, IconName> = {
+    song: 'music',
+    clock: 'timer',
+    agenda: 'calendar',
+    weather: 'sun',
+    speed: 'bolt',
+    today: 'data',
+  };
   const ALL_PAGES: PageId[] = ['home', 'reminders', 'calendar', 'media', 'timer', 'speed'];
   const PAGE_ICON: Record<PageId, IconName> = {
     home: 'home',
@@ -128,6 +136,36 @@
     }
   }
 
+  // ---------------------------------------------------------- notch while music plays
+
+  const ambientRows = $derived([
+    ...store.sform.mediaRotateItems,
+    ...AMBIENT_ALL.filter((a) => !store.sform.mediaRotateItems.includes(a)),
+  ]);
+  const rotOpts = $derived(
+    withValue([15, 30, 60, 120, 300], store.sform.mediaRotateSec).map((n) => ({
+      value: n,
+      label: n >= 60 && n % 60 === 0 ? t('set.min', { n: n / 60 }) : t('set.sec', { n }),
+    })),
+  );
+
+  const holdOpts = $derived(withValue([4, 6, 10, 15, 30], store.sform.mediaRotateHoldSec).map((n) => ({ value: n, label: t('set.sec', { n }) })));
+
+  function toggleAmbient(a: AmbientId) {
+    if (a === 'song') return;
+    const list = store.sform.mediaRotateItems;
+    store.sform.mediaRotateItems = list.includes(a) ? list.filter((x) => x !== a) : [...list, a];
+  }
+
+  function moveAmbient(a: AmbientId, d: -1 | 1) {
+    const list = [...store.sform.mediaRotateItems];
+    const i = list.indexOf(a);
+    const j = i + d;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    store.sform.mediaRotateItems = list;
+  }
+
   function movePage(p: PageId, d: -1 | 1) {
     const list = [...store.sform.pages];
     const i = list.indexOf(p);
@@ -139,6 +177,8 @@
 
   // ---------------------------------------------------------- calendars
 
+  /** Holiday calendars follow their own switch, so they are not in the picker. */
+  const pickable = $derived(store.gdata.calendars.filter((c) => !c.holiday));
   const primaryId = $derived(store.gdata.calendars.find((c) => c.primary)?.id ?? '');
   const calSet = $derived(store.sform.calendarIds.length ? store.sform.calendarIds : primaryId ? [primaryId] : []);
 
@@ -351,24 +391,6 @@
   {#if err}<div class="err" class:soft={recording === which}>{err}</div>{/if}
 {/snippet}
 
-{#snippet screen(p: Position)}
-  <svg class="scr" width="26" height="17" viewBox="0 0 26 17" aria-hidden="true">
-    <rect x="0.75" y="0.75" width="24.5" height="15.5" rx="2.6" fill="none" stroke="currentColor" stroke-opacity="0.4" stroke-width="1.5" />
-    {#if p === 'top'}
-      <rect x="8.5" y="0.75" width="9" height="3.4" rx="1.2" fill="currentColor" />
-    {:else if p === 'top-float'}
-      <rect x="8.5" y="2.8" width="9" height="2.8" rx="1.4" fill="currentColor" />
-    {:else if p === 'top-right'}
-      <rect x="15.5" y="0.75" width="7.5" height="3.4" rx="1.2" fill="currentColor" />
-    {:else if p === 'bottom'}
-      <rect x="8.5" y="12.85" width="9" height="3.4" rx="1.2" fill="currentColor" />
-    {:else}
-      <rect x="5" y="7" width="9" height="2.8" rx="1.4" fill="currentColor" />
-      <path d="M17.5 6.5v4M15.5 8.5h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-    {/if}
-  </svg>
-{/snippet}
-
 <div class="set">
   <header class="fh">
     <IconButton icon="back" title={t('btn.back')} size={26} onclick={() => store.settingsBack()} />
@@ -388,6 +410,36 @@
 
   <div class="scroll body" bind:this={body}>
     {#if tab === 'general'}
+      <div class="grp first">{t('set.account')}</div>
+      <section class="card sec">
+        {#if g.connected}
+          <div class="acct">
+            <span class="gdot"></span>
+            <span class="t-body ellipsis an">{t('set.connectedAs', { email: g.email ?? 'Google' })}</span>
+            <IconButton icon="sync" title={t('set.syncNow')} size={26} spin={store.syncing} onclick={() => store.syncGoogle()} />
+            <button type="button" class="btn soft-danger" onclick={() => store.askDisconnectGoogle()}>{t('set.disconnect')}</button>
+          </div>
+          {#if g.lastSync}<div class="note">{t('set.lastSync', { t: fmtClock(g.lastSync) })}</div>{/if}
+        {:else}
+          <div class="gconnect">
+            <GoogleButton busy={g.connecting} disabled={!g.configured || credsDirty} onclick={() => store.connectGoogle()} oncancel={() => store.cancelConnectGoogle()} />
+            <span class="t-small dimtxt">
+              {g.connecting
+                ? t('set.connecting')
+                : !g.configured
+                  ? t('set.clientHint')
+                  : credsDirty
+                    ? t('set.saveFirst')
+                    : t('set.scopeNote')}
+            </span>
+            {#if !g.configured || credsDirty}
+              <button type="button" class="btn" onclick={() => { adv = true; store.settingsTab = 'calendar'; }}>{t('set.openClient')}</button>
+            {/if}
+          </div>
+        {/if}
+        {#if g.error && !g.connected}<div class="err">{googleErrorText(store.lang, g.error)}</div>{/if}
+      </section>
+
       <section class="card sec">
         <div class="row">
           <span class="t-body lbl">{t('set.language')}</span>
@@ -479,22 +531,6 @@
         </button>
       </div>
     {:else if tab === 'look'}
-      <div class="grp first">{t('set.position')}</div>
-      <div class="posgrid" role="radiogroup" aria-label={t('set.position')}>
-        {#each POSITIONS as p (p)}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={store.sform.position === p}
-            class="pos"
-            class:on={store.sform.position === p}
-            onclick={() => (store.sform.position = p)}
-          >
-            {@render screen(p)}<span class="ellipsis">{t(`pos.${p}`)}</span>
-          </button>
-        {/each}
-      </div>
-
       <section class="card sec">
         {@render sw('hoverExpand', t('set.hover'), t('set.hoverDesc'))}
         {@render sw('edgeGlow', t('set.edgeGlow'), t('set.edgeGlowDesc'))}
@@ -527,6 +563,41 @@
           >
         {/each}
       </div>
+
+      <div class="grp">{t('set.ambient')}</div>
+      <section class="card sec">
+        {@render sw('mediaRotate', t('set.mediaRotate'), t('set.mediaRotateDesc'))}
+        {#if store.sform.mediaRotate}
+          <div class="row">
+            <span class="t-body lbl">{t('set.mediaRotateSec')}</span>
+            <Segmented options={rotOpts} bind:value={store.sform.mediaRotateSec} width={50} mono />
+          </div>
+          <div class="row">
+            <span class="t-body lbl">{t('set.mediaHoldSec')}</span>
+            <Segmented options={holdOpts} bind:value={store.sform.mediaRotateHoldSec} width={50} mono />
+          </div>
+          {#each ambientRows as a (a)}
+            {@const on = store.sform.mediaRotateItems.includes(a)}
+            {@const i = store.sform.mediaRotateItems.indexOf(a)}
+            <div class="prow" class:off={!on}>
+              <span class="pi"><Icon name={AMBIENT_ICON[a]} size={14} stroke={2.2} /></span>
+              <span class="t-body pl">{t(`ambient.${a}`)}</span>
+              {#if on}
+                <IconButton icon="up" title={t('set.moveUp')} size={22} disabled={i === 0} onclick={() => moveAmbient(a, -1)} />
+                <IconButton
+                  icon="down"
+                  title={t('set.moveDown')}
+                  size={22}
+                  disabled={i === store.sform.mediaRotateItems.length - 1}
+                  onclick={() => moveAmbient(a, 1)}
+                />
+              {/if}
+              <Toggle checked={on} label={t(`ambient.${a}`)} disabled={a === 'song'} onchange={() => toggleAmbient(a)} />
+            </div>
+          {/each}
+          <div class="note">{t('set.ambientHint')}</div>
+        {/if}
+      </section>
 
       <div class="grp">{t('set.pages')}</div>
       <section class="card sec">
@@ -571,42 +642,26 @@
         {@render stepper(t('set.pomoRounds'), 'pomodoroRounds', 2, 8, 1, false)}
       </section>
     {:else if tab === 'calendar'}
-      <section class="card sec">
-        {#if g.connected}
-          <div class="acct">
-            <span class="gdot"></span>
-            <span class="t-body ellipsis an">{t('set.connectedAs', { email: g.email ?? 'Google' })}</span>
-            <IconButton icon="sync" title={t('set.syncNow')} size={26} spin={store.syncing} onclick={() => store.syncGoogle()} />
-            <button type="button" class="btn soft-danger" onclick={() => store.askDisconnectGoogle()}>{t('set.disconnect')}</button>
-          </div>
-          {#if g.lastSync}<div class="note">{t('set.lastSync', { t: fmtClock(g.lastSync) })}</div>{/if}
-        {:else}
+      {#if !g.connected}
+        <section class="card sec">
           <div class="gconnect">
-            <GoogleButton busy={g.connecting} disabled={!g.configured || credsDirty} onclick={() => store.connectGoogle()} />
-            <span class="t-small dimtxt">
-              {g.connecting
-                ? t('set.connecting')
-                : !g.configured
-                  ? t('set.clientHint')
-                  : credsDirty
-                    ? t('set.saveFirst')
-                    : t('set.scopeNote')}
-            </span>
+            <span class="t-small dimtxt">{t('set.signInFirst')}</span>
+            <button type="button" class="btn" onclick={() => (store.settingsTab = 'general')}>{t('set.goGeneral')}</button>
           </div>
-        {/if}
-        {#if g.error && !g.connected}<div class="err">{googleErrorText(store.lang, g.error)}</div>{/if}
-      </section>
+        </section>
+      {/if}
 
       <section class="card sec">
         {@render sw('calendarEnabled', t('set.calendar'), t('set.calendarDesc'))}
         {@render sw('tasksEnabled', t('set.tasks'), t('set.tasksDesc'))}
         {@render sw('showPastEvents', t('set.pastEvents'), t('set.pastEventsDesc'))}
+        {@render sw('showHolidays', t('set.holidays'), t('set.holidaysDesc'))}
       </section>
 
-      {#if g.connected && store.gdata.calendars.length > 1}
+      {#if g.connected && pickable.length > 1}
         <div class="grp">{t('set.calendars')}</div>
         <section class="card sec">
-          {#each store.gdata.calendars as c (c.id)}
+          {#each pickable as c (c.id)}
             {@const on = calSet.includes(c.id)}
             <button type="button" class="cal" role="checkbox" aria-checked={on} onclick={() => toggleCal(c)}>
               <span class="box" class:on style:--c={c.color || 'var(--teal)'}
@@ -891,38 +946,6 @@
     50% {
       box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
     }
-  }
-
-  /* position */
-  .posgrid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-  }
-  .pos {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    min-width: 0;
-    height: 36px;
-    padding: 0 10px;
-    border-radius: 11px;
-    background: var(--card);
-    box-shadow: inset 0 0 0 1px #222228;
-    font: 500 12px/1 var(--font);
-    color: var(--txt2);
-    text-align: left;
-  }
-  .pos:hover {
-    background: var(--card-hi);
-  }
-  .pos.on {
-    background: #0d2422;
-    box-shadow: inset 0 0 0 1px var(--teal);
-    color: #5eead4;
-  }
-  .scr {
-    flex: none;
   }
 
   /* face chips */

@@ -5,7 +5,9 @@
   import { store, t } from '../lib/state.svelte';
   import { fmtClock, speedParts, fmtTotal } from '../lib/format';
   import { fmtDateTiny, fmtWhen } from '../lib/i18n';
-  import { contentIn, contentOut, lineIn, trackIn, trackOut } from '../lib/transitions';
+  import { evVars, normHex } from '../lib/evcolor';
+  import { contentIn, contentOut, lineIn, slotIn, slotOut, trackIn, trackOut } from '../lib/transitions';
+  import { weatherIcon } from '../lib/weather';
   import Icon from '../ui/Icon.svelte';
   import Equalizer from '../ui/Equalizer.svelte';
   import Marquee from '../ui/Marquee.svelte';
@@ -14,6 +16,12 @@
   const p = $derived(store.primary);
   const s = $derived(store.settings);
   const next = $derived(store.faceNext);
+  // "Sat Dec 5" → weekday + the rest, so the two can be styled apart in the clock widget.
+  const dateParts = $derived.by(() => {
+    const t = fmtDateTiny(store.lang, store.now);
+    const i = t.indexOf(' ');
+    return { wd: t.slice(0, i), rest: t.slice(i + 1) };
+  });
 
   const left = $derived(p?.startsAt != null ? p.startsAt - store.now : 0);
   const lastMinute = $derived(kind === 'countdown' && left > 0 && left <= 60_000);
@@ -24,6 +32,10 @@
   const urgent = $derived(
     kind === 'due' || (p?.source === 'calendar' && (p.startsAt ?? 0) <= store.now),
   );
+  /** A calendar event wears its own colour (icon, time label), as chosen when it was added. */
+  const evStyle = $derived(
+    p?.source === 'calendar' ? evVars(normHex(typeof p.data?.color === 'string' ? p.data.color : null)) : '',
+  );
 
   const down = $derived(speedParts(store.tick.down));
   const up = $derived(speedParts(store.tick.up));
@@ -32,6 +44,15 @@
   const animate = $derived(store.info.visible && !s.reduceMotion);
   const dueMore = $derived(kind === 'due' ? Math.max(0, store.dueList.length - 1) : 0);
   const trackKey = $derived(store.mediaData?.trackKey ?? '');
+  /** Which widget the resting notch shows while a song plays without a lyric line. */
+  const slot = $derived(kind === 'media' ? store.ambientSlot : 'song');
+  const wx = $derived(store.weather);
+  // The newest pane is as wide as the notch will be (the others keep the width they had), so while
+  // the notch springs to its new width the text is revealed / clipped instead of squeezed.
+  let paneEl: HTMLSpanElement | undefined = $state();
+  $effect(() => {
+    if (paneEl) paneEl.style.width = `${Math.max(0, store.size.w - 52)}px`; // padding 14+16, gap 8, equalizer 14
+  });
 
   $effect(() => {
     if (kind !== 'media' || !s.lyricsEnabled || !s.lyricsInNotch) return;
@@ -44,7 +65,7 @@
 </script>
 
 {#key kind === 'idle' || kind === 'tucked' ? kind : `${kind}:${p?.id ?? ''}`}
-  <div class="cmp {kind}" in:contentIn={{ delay: 40, duration: 220 }} out:contentOut>
+  <div class="cmp {kind}" style={evStyle} in:contentIn={{ delay: 40, duration: 220 }} out:contentOut>
     {#if kind === 'tucked'}
       <span class="tuck"></span>
     {:else if kind === 'idle'}
@@ -108,31 +129,54 @@
       <span class="ttl ellipsis">{store.timerLabel()}</span>
       <span class="lbl num tm">{store.compactLabel(p)}</span>
     {:else if kind === 'media' && store.media}
-      <span class="art">
-        {#key trackKey}
-          <span class="art-in" in:trackIn out:trackOut>
-            {#if store.mediaArtUrl}
-              <img src={store.mediaArtUrl} alt="" draggable="false" />
-            {:else}
-              <Icon name="music" size={11} />
+      <!-- The song, or — every so often, when no lyric line is playing — another widget; the
+           equalizer stays put so the music is always visible. -->
+      <span class="mslot">
+        {#key slot}
+          <span class="mpane" bind:this={paneEl} in:slotIn out:slotOut>
+            {#if slot === 'song'}
+              <span class="art">
+                {#key trackKey}
+                  <span class="art-in" in:trackIn out:trackOut>
+                    {#if store.mediaArtUrl}
+                      <img src={store.mediaArtUrl} alt="" draggable="false" />
+                    {:else}
+                      <Icon name="music" size={11} />
+                    {/if}
+                  </span>
+                {/key}
+              </span>
+              {#if lyric !== null}
+                {#key lyricKey}
+                  <span class="ttl lyric ellipsis" in:lineIn>{lyric}</span>
+                {/key}
+              {:else}
+                <!-- A new song slides the old title up and out. -->
+                <span class="ttl swap">
+                  {#key trackKey}
+                    <span class="sw" in:trackIn out:trackOut>
+                      <Marquee text={store.media.title} active={store.pointerInside && animate} />
+                    </span>
+                  {/key}
+                </span>
+              {/if}
+            {:else if slot === 'clock'}
+              <span class="ttl ellipsis clk"><b class="num big">{fmtClock(store.now)}</b><i class="sep"></i><span class="wd">{dateParts.wd}</span><span class="dt">{dateParts.rest}</span></span>
+            {:else if slot === 'weather' && wx}
+              <span class="gl"><Icon name={weatherIcon(wx.code, wx.day)} size={14} stroke={2} /></span>
+              <span class="ttl ellipsis">{store.ambientText('weather')}</span>
+            {:else if slot === 'agenda' && next}
+              <i class="dot" style:background={next.kind === 'reminder' ? 'var(--yel)' : (next.color ?? 'var(--blue-rim)')}></i>
+              <span class="ttl ellipsis">{store.ambientText('agenda')}</span>
+            {:else if slot === 'speed'}
+              <span class="ttl ellipsis"><span class="spd down num">↓ {down[0]} {down[1]}</span><span class="spd up num">↑ {up[0]} {up[1]}</span></span>
+            {:else if slot === 'today'}
+              <span class="gl"><Icon name="data" size={13} stroke={2} /></span>
+              <span class="ttl ellipsis num">{store.ambientText('today')}</span>
             {/if}
           </span>
         {/key}
       </span>
-      {#if lyric !== null}
-        {#key lyricKey}
-          <span class="ttl lyric ellipsis" in:lineIn>{lyric}</span>
-        {/key}
-      {:else}
-        <!-- A new song slides the old title up and out. -->
-        <span class="ttl swap">
-          {#key trackKey}
-            <span class="sw" in:trackIn out:trackOut>
-              <Marquee text={store.media.title} active={store.pointerInside && animate} />
-            </span>
-          {/key}
-        </span>
-      {/if}
       {#if store.mediaData?.playing}
         <Equalizer playing={animate} />
       {:else}
@@ -155,18 +199,16 @@
     color: var(--txt);
     white-space: nowrap;
   }
-  .cmp.media {
-    padding: 0 18px;
-    gap: 10px;
-  }
+  /* Bottom corners are round (r 14), so content keeps clear of them: 14 px on the left, 16 px on the
+     right (the equalizer's bars are narrower than their box). Widths in state.svelte.ts add up from these. */
   .cmp.due,
   .cmp.countdown,
   .cmp.timer {
-    padding: 0 12px 0 4px;
+    padding: 0 14px 0 6px;
     gap: 8px;
   }
   .cmp.media {
-    padding: 0 12px 0 5px;
+    padding: 0 16px 0 14px;
     gap: 8px;
   }
   .cmp.tucked {
@@ -234,8 +276,8 @@
     color: var(--yel);
   }
   .ico.calendar {
-    background: #0c2533;
-    color: var(--blue-rim);
+    background: var(--ev-halo, #0c2533);
+    color: var(--ev-fg, var(--blue-rim));
   }
   .ico.timer {
     background: var(--teal-fill);
@@ -249,8 +291,8 @@
     color: #1c1400;
   }
   .ico.calendar.urgent {
-    background: var(--green-hi);
-    color: #fff;
+    background: var(--ev, var(--green-hi));
+    color: var(--ev-ink, #fff);
     animation: none;
   }
   .ico.last {
@@ -273,6 +315,7 @@
     flex: 1;
     min-width: 0;
     overflow: hidden;
+    line-height: 1.4; /* line-height 1 would shave the descenders off in this overflow-hidden box */
   }
   .ttl.swap {
     position: relative;
@@ -310,10 +353,10 @@
     color: var(--yel);
   }
   .lbl.calendar {
-    color: var(--blue-rim);
+    color: var(--ev-fg, var(--blue-rim));
   }
   .lbl.calendar.urgent {
-    color: #4ade80;
+    color: var(--ev-fg, #4ade80);
   }
   .lbl.tm {
     color: var(--teal);
@@ -329,6 +372,62 @@
   }
   .join:hover {
     background: #15803d;
+  }
+  /* The part of the media notch that swaps (song / other widgets); the equalizer stays. */
+  .mslot {
+    position: relative;
+    flex: 1;
+    align-self: stretch;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .mpane {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    /* The base line-height of 1 clips descenders (g, j, p, y) in the overflow-hidden title boxes. */
+    line-height: 1.4;
+  }
+  /* Clock widget: big tabular time, hairline divider, weekday in teal caps, date in soft grey. */
+  .clk {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .clk .big {
+    font: 700 14.5px/1.3 var(--font);
+    letter-spacing: 0.01em;
+  }
+  .clk .sep {
+    flex: none;
+    width: 1px;
+    height: 13px;
+    border-radius: 1px;
+    background: linear-gradient(180deg, transparent, var(--teal), transparent);
+    opacity: 0.7;
+  }
+  .clk .wd {
+    flex: none;
+    color: var(--teal);
+    font: 700 10px/1.3 var(--font);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .clk .dt {
+    margin-left: -3px;
+    color: var(--txt2);
+    font: 500 12px/1.3 var(--font);
+  }
+  .gl {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 18px;
+    color: var(--txt2);
   }
   .art {
     display: grid;

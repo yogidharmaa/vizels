@@ -27,6 +27,14 @@
   --btn: #17171a;
   --btn-hi: #26262c;
 
+  /* Shared look of rows, chips and primary pills (Agenda redesign): one accent
+     gradient (the rim colours), one resting surface, one hover surface. */
+  --grad: linear-gradient(135deg, var(--teal), var(--blue-rim));
+  --on-grad: #03141b;
+  --surface: #0e0e11;
+  --surface-hi: #15151a;
+  --holiday: var(--red-soft);
+
   --font: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
   --font-display: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
   --ease-out: cubic-bezier(0.22, 0.8, 0.3, 1);
@@ -208,6 +216,87 @@ img {
   border-radius: 15px;
   padding: 0 16px;
   font-size: 12.5px;
+}
+
+/* Small primary pill (Join, "Up next" actions): the accent gradient, dark text. */
+.btn-grad {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 26px;
+  padding: 0 11px 0 9px;
+  border-radius: 13px;
+  background: var(--grad);
+  color: var(--on-grad);
+  font: 700 12px/1 var(--font);
+  transition:
+    filter 0.16s,
+    transform 0.16s cubic-bezier(0.3, 0.7, 0.4, 1.4);
+}
+.btn-grad:hover {
+  filter: brightness(1.1);
+}
+.btn-grad:active {
+  transform: scale(0.96);
+}
+
+/* Quiet pill in page headers (Calendar ↗, Tasks ↗, Today). */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 13px;
+  background: var(--surface-hi);
+  box-shadow: inset 0 0 0 1px #24242a;
+  color: var(--txt2);
+  font: 600 11.5px/1 var(--font);
+  white-space: nowrap;
+  transition:
+    background 0.16s,
+    color 0.16s;
+}
+.pill:hover {
+  background: var(--btn-hi);
+  color: var(--txt);
+}
+
+/* A row resting on the notch: dark card, lifts on hover. */
+.btn-gt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 12px 0 9px;
+  border-radius: 13px;
+  background: linear-gradient(135deg, #4a9bff, #2684fc);
+  color: #fff;
+  font: 700 11.5px/1 var(--font);
+  letter-spacing: 0;
+  text-transform: none;
+  transition:
+    filter 0.16s,
+    transform 0.16s cubic-bezier(0.3, 0.7, 0.4, 1.4);
+}
+.btn-gt:hover {
+  filter: brightness(1.1);
+}
+.btn-gt:active {
+  transform: scale(0.96);
+}
+.btn-gt:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.row-card {
+  border-radius: 13px;
+  background: var(--surface);
+  transition: background 0.16s;
+}
+.row-card:hover {
+  background: var(--surface-hi);
 }
 
 .field {

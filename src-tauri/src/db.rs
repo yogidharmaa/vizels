@@ -60,6 +60,11 @@ CREATE TABLE IF NOT EXISTS lyrics_cache (
     instrumental INTEGER NOT NULL DEFAULT 0,
     fetched_at   INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS event_colors (
+    event_id   TEXT PRIMARY KEY,
+    color      TEXT    NOT NULL,
+    created_at INTEGER NOT NULL
+);
 "#;
 
 pub type Usage = HashMap<(String, u32), (u64, u64)>;
@@ -68,6 +73,15 @@ pub type AppUsage = HashMap<(String, u32, String), u64>;
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    // Reminders sent to Google Tasks remember the task (older databases lack these).
+    for col in ["gtask_id", "gtask_list"] {
+        let has: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('reminders') WHERE name = ?1")?
+            .exists(params![col])?;
+        if !has {
+            conn.execute(&format!("ALTER TABLE reminders ADD COLUMN {col} TEXT"), [])?;
+        }
+    }
     Ok(conn)
 }
 
@@ -94,6 +108,34 @@ pub fn kv_set(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()>
 pub fn kv_delete(conn: &Connection, key: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- event colors
+
+/// Google only knows 11 event colours; the exact one picked in Vizels is kept here
+/// (event id → `#RRGGBB`) so every list, dot and pop-up shows what the user chose.
+pub fn event_color_set(conn: &Connection, event_id: &str, color: &str, now_ms: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO event_colors (event_id, color, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(event_id) DO UPDATE SET color = excluded.color",
+        params![event_id, color, now_ms],
+    )?;
+    Ok(())
+}
+
+/// All remembered colours; entries older than two years are dropped first.
+pub fn event_colors_load(conn: &Connection, now_ms: i64) -> HashMap<String, String> {
+    let cutoff = now_ms - 730 * 86_400_000;
+    let _ = conn.execute("DELETE FROM event_colors WHERE created_at < ?1", params![cutoff]);
+    let mut out = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT event_id, color FROM event_colors") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (id, color) in rows.flatten() {
+                out.insert(id, color);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- usage
@@ -338,10 +380,26 @@ fn row_to_reminder(r: &Row<'_>) -> rusqlite::Result<Reminder> {
         snoozed_until: r.get(6)?,
         created_at: r.get(7)?,
         attachments: Vec::new(),
+        gtask_id: r.get(8)?,
+        gtask_list: r.get(9)?,
     })
 }
 
-const REMINDER_COLS: &str = "id, title, due_at, repeat, done, fired_at, snoozed_until, created_at";
+const REMINDER_COLS: &str =
+    "id, title, due_at, repeat, done, fired_at, snoozed_until, created_at, gtask_id, gtask_list";
+
+/// Remembers (or forgets, with `None`) the Google task a reminder was sent to.
+pub fn reminder_set_gtask(conn: &Connection, id: i64, task: Option<(&str, &str)>) -> rusqlite::Result<()> {
+    let (list, tid) = match task {
+        Some((l, t)) => (Some(l), Some(t)),
+        None => (None, None),
+    };
+    conn.execute(
+        "UPDATE reminders SET gtask_list = ?2, gtask_id = ?3 WHERE id = ?1",
+        params![id, list, tid],
+    )?;
+    Ok(())
+}
 
 /// Every reminder that is not done, soonest first.
 pub fn reminders_active(conn: &Connection) -> rusqlite::Result<Vec<Reminder>> {

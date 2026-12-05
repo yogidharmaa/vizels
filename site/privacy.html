@@ -52,13 +52,13 @@
     <p>Lokasinya: <code>%APPDATA%\com.yogidharma.vizels</code> dan <code>%LOCALAPPDATA%\com.yogidharma.vizels</code>.</p>
 
     <h3>2. Data pengguna Google</h3>
-    <p>Kalau kamu menekan <strong>Hubungkan Google</strong>, Vizels meminta izin baca saja:</p>
+    <p>Kalau kamu menekan <strong>Hubungkan Google</strong>, Vizels meminta izin untuk membaca kalender dan menambahkan acara ke dalamnya, serta membaca dan mengubah tugas:</p>
     <table>
       <tr><th>Izin</th><th>Dipakai untuk</th></tr>
       <tr><td><code>openid</code>, <code>email</code></td><td>Menampilkan akun yang terhubung.</td></tr>
       <tr><td><code>calendar.calendarlist.readonly</code></td><td>Menampilkan daftar kalendermu supaya kamu bisa memilih kalender mana yang ditampilkan.</td></tr>
-      <tr><td><code>calendar.events.readonly</code></td><td>Menampilkan acara hari ini sampai 8 hari ke depan, hitung mundur sebelum acara, dan tombol Gabung (link Meet/Zoom/Teams dari acara).</td></tr>
-      <tr><td><code>tasks.readonly</code></td><td>Menampilkan tugas Google Tasks-mu.</td></tr>
+      <tr><td><code>calendar.events</code></td><td>Menampilkan acara hari ini sampai 8 hari ke depan (dan bulan lain saat kamu membukanya), hitung mundur sebelum acara, tombol Gabung (link Meet/Zoom/Teams dari acara), dan membuat acara baru bila kamu menambahkannya dari panel. Vizels tidak mengedit atau menghapus acara yang sudah ada.</td></tr>
+      <tr><td><code>tasks</code></td><td>Menampilkan tugas Google Tasks-mu, dan hanya atas perintahmu: menandai tugas selesai, menambah, mengubah, atau menghapus tugas dari panel Agenda, serta mengirim Pengingat ke Google Tasks bila kamu menyalakan opsinya. Vizels tidak menyentuh tugas yang tidak kamu pilih.</td></tr>
     </table>
     <ul>
       <li>Acara dan tugas hanya disimpan di memori selama Vizels berjalan, dan diambil langsung dari Google ke PC-mu. Data itu tidak dikirim ke server lain.</li>
@@ -103,13 +103,13 @@
     <p>Locations: <code>%APPDATA%\com.yogidharma.vizels</code> and <code>%LOCALAPPDATA%\com.yogidharma.vizels</code>.</p>
 
     <h3>2. Google user data</h3>
-    <p>When you press <strong>Connect Google</strong>, Vizels asks for read-only access:</p>
+    <p>When you press <strong>Connect Google</strong>, Vizels asks to read your calendar and add events to it, and to read and change your tasks:</p>
     <table>
       <tr><th>Scope</th><th>Used for</th></tr>
       <tr><td><code>openid</code>, <code>email</code></td><td>Showing which account is connected.</td></tr>
       <tr><td><code>calendar.calendarlist.readonly</code></td><td>Listing your calendars so you can choose which ones to show.</td></tr>
-      <tr><td><code>calendar.events.readonly</code></td><td>Showing events from today through the next 8 days, countdowns before events, and a Join button (the Meet/Zoom/Teams link in the event).</td></tr>
-      <tr><td><code>tasks.readonly</code></td><td>Showing your Google Tasks.</td></tr>
+      <tr><td><code>calendar.events</code></td><td>Showing events from today through the next 8 days (and other months when you open them), countdowns before events, a Join button (the Meet/Zoom/Teams link in the event), and creating a new event when you add one from the panel. Vizels does not edit or delete existing events.</td></tr>
+      <tr><td><code>tasks</code></td><td>Showing your Google Tasks, and only when you ask: marking a task done, adding, editing or deleting a task from the Agenda panel, and sending a Reminder to Google Tasks when you turn that option on. Vizels does not touch tasks you did not pick.</td></tr>
     </table>
     <ul>
       <li>Events and tasks are fetched directly from Google to your PC and kept in memory only while Vizels runs. They are not sent to any other server.</li>

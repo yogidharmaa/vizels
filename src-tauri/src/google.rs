@@ -1,14 +1,16 @@
 //! Google integration (opt-in): OAuth 2.0 PKCE with a loopback redirect,
-//! read-only Calendar + Tasks polling (every minute, right away when a page
-//! opens or the PC wakes up), alerts that follow each event's own Google
-//! reminders, and a one-click "Join" for online meetings.
+//! Calendar and Tasks polling (every minute, right away when a page opens or the
+//! PC wakes up). Writes are limited to what the panel offers: new Calendar events,
+//! and Tasks added / edited / ticked off / deleted. Alerts follow each event's own
+//! Google reminders; online meetings get a one-click "Join".
 //!
 //! Keep reminders are read through Google Tasks — the consumer Keep API is
 //! enterprise-only and Keep reminders now live in Tasks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -35,13 +37,19 @@ const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 const CALENDARS_URL: &str = "https://www.googleapis.com/calendar/v3/calendars";
 const CALENDAR_LIST_URL: &str = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
 const TASKLISTS_URL: &str = "https://tasks.googleapis.com/tasks/v1/users/@me/lists";
-const SCOPES: &str = "openid email https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/tasks.readonly";
+const SCOPES: &str = "openid email https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/tasks";
 const CRED_TARGET: &str = "Vizels/google-refresh-token";
 
 const SYNC_INTERVAL_SECS: u64 = 60;
 /// Opening a page re-syncs when the data is older than this.
 const STALE_MS: i64 = 30_000;
 const MAX_BACKOFF_SECS: u64 = 300;
+/// Events are read page by page (250 each); this keeps a runaway calendar bounded.
+const MAX_EVENT_PAGES: usize = 8;
+/// Tasks due further out than this are not read (overdue ones always are).
+const TASK_HORIZON_DAYS: i64 = 92;
+/// Longest window the Agenda may ask for at once (a 6-week month grid + slack).
+const MAX_RANGE_DAYS: i64 = 70;
 
 /// OAuth client baked in at build time (`.env`, see build.rs). Empty when absent.
 const EMBEDDED_CLIENT_ID: Option<&str> = option_env!("VIZELS_GOOGLE_CLIENT_ID");
@@ -74,6 +82,8 @@ pub struct CalEvent {
     pub join_kind: Option<String>,
     pub calendar_id: String,
     pub color: Option<String>,
+    /// Comes from a Google holiday calendar (shown in the Agenda only: no alerts).
+    pub holiday: bool,
     /// Popup reminders in minutes before the start (Google settings of the event).
     #[serde(skip)]
     pub reminders: Vec<i64>,
@@ -86,6 +96,19 @@ pub struct CalendarInfo {
     pub title: String,
     pub color: Option<String>,
     pub primary: bool,
+    /// Google's automatic holiday calendar of a region.
+    pub holiday: bool,
+    /// The user may add events here (owner / writer).
+    pub writable: bool,
+    /// The calendar's default pop-up reminders (minutes before): what a new event starts with.
+    pub default_reminders: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListInfo {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -96,7 +119,13 @@ pub struct TaskItem {
     /// `YYYY-MM-DD` (Google Tasks only stores the date).
     pub due: Option<String>,
     pub list: String,
+    /// Google Tasks list id (needed to tick the task off).
+    pub list_id: String,
     pub overdue: bool,
+    /// The task's notes (Google caps them at 8,192 characters; we keep the first 2,000).
+    pub notes: String,
+    /// Completed (only in the "done" history).
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +147,7 @@ pub struct GoogleData {
     pub events: Vec<CalEvent>,
     pub tasks: Vec<TaskItem>,
     pub calendars: Vec<CalendarInfo>,
+    pub task_lists: Vec<TaskListInfo>,
 }
 
 #[derive(Default)]
@@ -132,11 +162,14 @@ pub struct GoogleState {
     pub events: Vec<CalEvent>,
     pub tasks: Vec<TaskItem>,
     pub calendars: Vec<CalendarInfo>,
+    pub task_lists: Vec<TaskListInfo>,
     /// Calendar activities the user dismissed (`cal:<id>`).
     pub dismissed: HashSet<String>,
     /// `<id>#<stage>` already sent as a Windows notification.
     pub notified: HashSet<String>,
     pub backoff: u64,
+    /// Exact colour picked in Vizels for events it created (event id → `#RRGGBB`).
+    pub event_colors: HashMap<String, String>,
 }
 
 impl GoogleState {
@@ -144,6 +177,7 @@ impl GoogleState {
         Self {
             connected: win::cred_read(CRED_TARGET).is_some(),
             email: db::kv_get(conn, "google_email"),
+            event_colors: db::event_colors_load(conn, util::now_ms()),
             ..Self::default()
         }
     }
@@ -173,6 +207,8 @@ struct EventsResp {
     items: Vec<GEvent>,
     #[serde(default)]
     default_reminders: Vec<GReminder>,
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,12 +262,18 @@ struct GCalendar {
     background_color: Option<String>,
     #[serde(default)]
     primary: Option<bool>,
+    #[serde(default)]
+    access_role: Option<String>,
+    #[serde(default)]
+    default_reminders: Vec<GReminder>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GEvent {
     id: String,
+    #[serde(default)]
+    color_id: Option<String>,
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
@@ -277,9 +319,12 @@ struct GTaskList {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TasksResp {
     #[serde(default)]
     items: Vec<GTask>,
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +336,10 @@ struct GTask {
     due: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    completed: Option<String>,
 }
 
 // ------------------------------------------------------------------ helpers
@@ -387,11 +436,13 @@ pub fn data(app: &AppHandle) -> GoogleData {
                 Vec::new()
             },
             calendars: g.calendars.clone(),
+            task_lists: g.task_lists.clone(),
         },
         Err(_) => GoogleData {
             events: Vec::new(),
             tasks: Vec::new(),
             calendars: Vec::new(),
+            task_lists: Vec::new(),
         },
     };
     data
@@ -412,13 +463,13 @@ fn oauth_page(ok: bool, en: bool) -> String {
         (true, false) => (
             "Login berhasil",
             "Kembali ke Vizels: agenda dan tugas Google-mu muncul dalam beberapa detik.",
-            "Vizels hanya membaca kalender dan tugas. Kunci aksesnya disimpan di Windows Credential Manager di PC ini, tidak dikirim ke server mana pun.",
+            "Vizels membaca kalendermu, dan hanya menulis saat kamu menambah acara atau mengubah tugas dari panel. Kunci aksesnya disimpan di Windows Credential Manager di PC ini, tidak dikirim ke server mana pun.",
             "Tab ini boleh ditutup.",
         ),
         (true, true) => (
             "Signed in",
             "Head back to Vizels: your Google agenda and tasks show up in a few seconds.",
-            "Vizels only reads your calendar and tasks. The access key stays in Windows Credential Manager on this PC and is never sent to any server.",
+            "Vizels reads your calendar, and only writes when you add an event or change a task from the panel. The access key stays in Windows Credential Manager on this PC and is never sent to any server.",
             "You can close this tab.",
         ),
         (false, false) => (
@@ -445,11 +496,24 @@ fn oauth_page(ok: bool, en: bool) -> String {
         .replace("{{close}}", close)
 }
 
+/// Set by "Batal" while the sign-in waits for the browser: the user closed the tab (nothing tells
+/// us that) or changed their mind, so the wait ends at once instead of running out its minutes.
+static CONNECT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Ends a sign-in that is waiting for the browser.
+pub fn cancel_connect(app: &AppHandle) {
+    CONNECT_CANCEL.store(true, Ordering::SeqCst);
+    let _ = app;
+}
+
 /// Waits for Google to redirect the browser to our loopback listener.
 fn wait_for_code(listener: TcpListener, expected_state: &str, en: bool) -> Result<String, String> {
     listener.set_nonblocking(true).map_err(util::err)?;
     let deadline = Instant::now() + Duration::from_secs(240);
     loop {
+        if CONNECT_CANCEL.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
         if Instant::now() > deadline {
             return Err("timeout".into());
         }
@@ -615,6 +679,7 @@ pub async fn connect(app: AppHandle) -> Result<GoogleStatus, String> {
             g.error = None;
         };
     }
+    CONNECT_CANCEL.store(false, Ordering::SeqCst);
     emit_status(&app);
 
     let result = connect_inner(&app, &client_id, &client_secret).await;
@@ -624,7 +689,10 @@ pub async fn connect(app: AppHandle) -> Result<GoogleStatus, String> {
         if let Ok(mut g) = st.google.lock() {
             g.connecting = false;
             if let Err(e) = &result {
-                g.error = Some(e.clone());
+                // Cancelling is not a failure: no red message.
+                if e != "cancelled" {
+                    g.error = Some(e.clone());
+                }
             }
         };
         if result.is_ok() {
@@ -760,6 +828,454 @@ async fn get_json<T: serde::de::DeserializeOwned>(
     Err("unauthorized".into())
 }
 
+/// POST / PATCH with a JSON body. A 403 means the stored sign-in predates the
+/// Tasks write permission: the panel then offers "reconnect".
+async fn send_json(
+    app: &AppHandle,
+    method: reqwest::Method,
+    url: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    for attempt in 0..2 {
+        let token = access_token(app).await?;
+        let mut req = http().request(method.clone(), url).bearer_auth(&token);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await.map_err(net_err)?;
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+            forget_access_token(app);
+            continue;
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err("scope".into());
+        }
+        if !status.is_success() {
+            return Err(format!("api_http_{}", status.as_u16()));
+        }
+        // DELETE answers with an empty body.
+        let text = resp.text().await.map_err(net_err)?;
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        return serde_json::from_str(&text).map_err(util::err);
+    }
+    Err("unauthorized".into())
+}
+
+fn task_url(list_id: &str, task_id: &str) -> String {
+    format!(
+        "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks/{}",
+        enc_segment(list_id),
+        enc_segment(task_id)
+    )
+}
+
+/// Sends a reminder to Google Tasks: creates the task, or updates the one made
+/// before (`existing` = list id + task id). Google keeps only the date of `due_day`
+/// (`YYYY-MM-DD`); `notes` carries everything else (time, links…).
+pub async fn task_push(
+    app: &AppHandle,
+    existing: Option<(&str, &str)>,
+    title: &str,
+    due_day: &str,
+    notes: &str,
+) -> Result<(String, String), String> {
+    NaiveDate::parse_from_str(due_day, "%Y-%m-%d").map_err(|_| "bad_request".to_string())?;
+    let body = json!({
+        "title": title,
+        "due": format!("{due_day}T00:00:00.000Z"),
+        "notes": notes,
+        "status": "needsAction",
+    });
+    if let Some((list, id)) = existing {
+        match send_json(app, reqwest::Method::PATCH, &task_url(list, id), Some(&body)).await {
+            Ok(_) => {
+                app.state::<AppState>().google_wake.notify_one();
+                return Ok((list.to_string(), id.to_string()));
+            }
+            // Deleted on the phone meanwhile: make a fresh one below.
+            Err(e) if e == "api_http_404" => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let resp = send_json(
+        app,
+        reqwest::Method::POST,
+        "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks",
+        Some(&body),
+    )
+    .await?;
+    let id = resp
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "bad_response".to_string())?
+        .to_string();
+    app.state::<AppState>().google_wake.notify_one();
+    Ok(("@default".to_string(), id))
+}
+
+/// Deletes a task made by `task_push` (already gone counts as done).
+pub async fn task_remove(app: &AppHandle, list_id: &str, task_id: &str) -> Result<(), String> {
+    match send_json(app, reqwest::Method::DELETE, &task_url(list_id, task_id), None).await {
+        Ok(_) => {}
+        Err(e) if e == "api_http_404" => {}
+        Err(e) => return Err(e),
+    }
+    if let Ok(mut g) = app.state::<AppState>().google.lock() {
+        g.tasks.retain(|t| t.id != task_id);
+    };
+    emit_data(app);
+    Ok(())
+}
+
+/// Ticks a task off (or back on). On success it leaves the panel's list at once;
+/// the next sync confirms it.
+pub async fn task_set_done(app: &AppHandle, list_id: &str, task_id: &str, done: bool) -> Result<(), String> {
+    if list_id.is_empty() || task_id.is_empty() {
+        return Err("bad_request".into());
+    }
+    let url = format!(
+        "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks/{}",
+        enc_segment(list_id),
+        enc_segment(task_id)
+    );
+    let body = json!({ "status": if done { "completed" } else { "needsAction" } });
+    send_json(app, reqwest::Method::PATCH, &url, Some(&body)).await?;
+    if done {
+        if let Ok(mut g) = app.state::<AppState>().google.lock() {
+            g.tasks.retain(|t| t.id != task_id);
+        };
+        emit_data(app);
+    }
+    Ok(())
+}
+
+fn parse_day(d: &str) -> Result<String, String> {
+    Ok(NaiveDate::parse_from_str(d, "%Y-%m-%d")
+        .map_err(|_| "bad_request".to_string())?
+        .format("%Y-%m-%d")
+        .to_string())
+}
+
+fn clean_notes(n: &str) -> String {
+    n.trim().chars().take(8000).collect()
+}
+
+/// Adds a task (`list_id` None = the default list). `due` is a local day (`YYYY-MM-DD`),
+/// as Google Tasks only stores the date.
+pub async fn task_add(
+    app: &AppHandle,
+    title: &str,
+    due: Option<&str>,
+    list_id: Option<&str>,
+    notes: Option<&str>,
+) -> Result<TaskItem, String> {
+    let title: String = title.trim().chars().take(200).collect();
+    if title.is_empty() {
+        return Err("bad_request".into());
+    }
+    let due_day = match due {
+        Some(d) => Some(parse_day(d)?),
+        None => None,
+    };
+    let notes = notes.map(clean_notes).unwrap_or_default();
+    let list = list_id.filter(|l| !l.is_empty()).unwrap_or("@default").to_string();
+    let mut body = json!({ "title": title });
+    if let Some(d) = &due_day {
+        body["due"] = json!(format!("{d}T00:00:00.000Z"));
+    }
+    if !notes.is_empty() {
+        body["notes"] = json!(notes);
+    }
+    let url = format!(
+        "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks",
+        enc_segment(&list)
+    );
+    let resp = send_json(app, reqwest::Method::POST, &url, Some(&body)).await?;
+    let id = resp
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "bad_response".to_string())?
+        .to_string();
+    let list_name = app
+        .state::<AppState>()
+        .google
+        .lock()
+        .ok()
+        .and_then(|g| g.task_lists.iter().find(|l| l.id == list).map(|l| l.title.clone()))
+        .unwrap_or_default();
+    let item = TaskItem {
+        id,
+        title,
+        overdue: due_day.as_deref().map_or(false, |d| d < util::day_key(util::today()).as_str()),
+        due: due_day,
+        list: list_name,
+        list_id: list,
+        notes,
+        done: false,
+    };
+    if let Ok(mut g) = app.state::<AppState>().google.lock() {
+        g.tasks.push(item.clone());
+        sort_tasks(&mut g.tasks);
+    };
+    emit_data(app);
+    // A sync a moment later fills in anything we could not know.
+    app.state::<AppState>().google_wake.notify_one();
+    Ok(item)
+}
+
+fn sort_tasks(tasks: &mut [TaskItem]) {
+    tasks.sort_by(|a, b| {
+        a.due
+            .is_none()
+            .cmp(&b.due.is_none())
+            .then_with(|| a.due.cmp(&b.due))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+}
+
+/// Edits a task's title, date (`None` clears it) and notes.
+pub async fn task_update(
+    app: &AppHandle,
+    list_id: &str,
+    task_id: &str,
+    title: &str,
+    due: Option<&str>,
+    notes: &str,
+) -> Result<(), String> {
+    let title: String = title.trim().chars().take(200).collect();
+    if title.is_empty() || list_id.is_empty() || task_id.is_empty() {
+        return Err("bad_request".into());
+    }
+    let due_day = match due {
+        Some(d) => Some(parse_day(d)?),
+        None => None,
+    };
+    let notes = clean_notes(notes);
+    let body = json!({
+        "title": title,
+        "notes": notes,
+        // `null` clears the date.
+        "due": due_day.as_ref().map(|d| format!("{d}T00:00:00.000Z")),
+    });
+    send_json(app, reqwest::Method::PATCH, &task_url(list_id, task_id), Some(&body)).await?;
+    if let Ok(mut g) = app.state::<AppState>().google.lock() {
+        let today = util::day_key(util::today());
+        if let Some(t) = g.tasks.iter_mut().find(|t| t.id == task_id) {
+            t.title = title;
+            t.overdue = due_day.as_deref().map_or(false, |d| d < today.as_str());
+            t.due = due_day;
+            t.notes = notes.chars().take(NOTES_KEEP).collect();
+        }
+        sort_tasks(&mut g.tasks);
+    };
+    emit_data(app);
+    app.state::<AppState>().google_wake.notify_one();
+    Ok(())
+}
+
+/// Google's 11 event colours: `colorId` → the hex Calendar draws today. The API accepts
+/// nothing else, so any other colour is sent as its nearest neighbour here (the exact one
+/// is kept in Vizels, see `GoogleState::event_colors`).
+const GOOGLE_EVENT_COLORS: [(&str, u32); 11] = [
+    ("1", 0x7986CB),
+    ("2", 0x33B679),
+    ("3", 0x8E24AA),
+    ("4", 0xE67C73),
+    ("5", 0xF6BF26),
+    ("6", 0xF4511E),
+    ("7", 0x039BE5),
+    ("8", 0x616161),
+    ("9", 0x3F51B5),
+    ("10", 0x0B8043),
+    ("11", 0xD50000),
+];
+
+/// Google allows at most 5 reminders per event, up to 4 weeks ahead.
+const MAX_EVENT_REMINDERS: usize = 5;
+const MAX_REMINDER_MINUTES: i64 = 40_320;
+
+/// `#RRGGBB` in any case → upper-case `#RRGGBB`; anything else → None.
+fn clean_hex(c: &str) -> Option<String> {
+    let c = c.trim();
+    let digits = c.strip_prefix('#')?;
+    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{}", digits.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn hex_rgb(hex: &str) -> Option<(i64, i64, i64)> {
+    let v = u32::from_str_radix(hex.strip_prefix('#')?, 16).ok()?;
+    Some((i64::from(v >> 16 & 0xFF), i64::from(v >> 8 & 0xFF), i64::from(v & 0xFF)))
+}
+
+fn rgb_of(v: u32) -> (i64, i64, i64) {
+    (i64::from(v >> 16 & 0xFF), i64::from(v >> 8 & 0xFF), i64::from(v & 0xFF))
+}
+
+/// Google `colorId` whose colour is closest to `hex` ("redmean" distance, cheap and
+/// close enough to how the eye sees it).
+fn nearest_color_id(hex: &str) -> Option<&'static str> {
+    let (r, g, b) = hex_rgb(hex)?;
+    GOOGLE_EVENT_COLORS
+        .iter()
+        .min_by_key(|(_, v)| {
+            let (r2, g2, b2) = rgb_of(*v);
+            let rm = (r + r2) / 2;
+            let (dr, dg, db) = (r - r2, g - g2, b - b2);
+            ((512 + rm) * dr * dr >> 8) + 4 * dg * dg + ((767 - rm) * db * db >> 8)
+        })
+        .map(|(id, _)| *id)
+}
+
+/// Colour of an event's Google `colorId` (1–11).
+fn color_of_id(id: &str) -> Option<String> {
+    GOOGLE_EVENT_COLORS
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, v)| format!("#{v:06X}"))
+}
+
+/// Pop-up reminders to send: sorted, unique, 1 min … 4 weeks, at most 5.
+fn clean_reminders(list: &[i64]) -> Vec<i64> {
+    let mut v: Vec<i64> = list
+        .iter()
+        .copied()
+        .filter(|m| *m >= 1 && *m <= MAX_REMINDER_MINUTES)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.truncate(MAX_EVENT_REMINDERS);
+    v
+}
+
+/// Adds an event to a calendar (`calendar_id` None = the primary one). Timed events use
+/// local time; all-day events cover `start`..`end` as whole days (`end` exclusive, like Google).
+/// `color` (`#RRGGBB`) tints the event; `reminders` (minutes before) replace the calendar's
+/// default ones — `Some(&[])` means "no reminders", `None` keeps Google's defaults.
+#[allow(clippy::too_many_arguments)]
+pub async fn event_add(
+    app: &AppHandle,
+    calendar_id: Option<&str>,
+    title: &str,
+    start: i64,
+    end: i64,
+    all_day: bool,
+    location: Option<&str>,
+    description: Option<&str>,
+    color: Option<&str>,
+    reminders: Option<&[i64]>,
+) -> Result<CalEvent, String> {
+    let title: String = title.trim().chars().take(200).collect();
+    if title.is_empty() || end <= start {
+        return Err("bad_request".into());
+    }
+    let cal = calendar_id.filter(|c| !c.is_empty()).unwrap_or("primary").to_string();
+    let (start_json, end_json) = if all_day {
+        let d = |ms: i64| {
+            util::local_from_ms(ms)
+                .map(|t| t.format("%Y-%m-%d").to_string())
+                .ok_or_else(|| "bad_request".to_string())
+        };
+        (json!({ "date": d(start)? }), json!({ "date": d(end)? }))
+    } else {
+        let t = |ms: i64| {
+            util::local_from_ms(ms)
+                .map(|t| t.to_rfc3339())
+                .ok_or_else(|| "bad_request".to_string())
+        };
+        (json!({ "dateTime": t(start)? }), json!({ "dateTime": t(end)? }))
+    };
+    let mut body = json!({ "summary": title, "start": start_json, "end": end_json });
+    let location: Option<String> = location
+        .map(|l| l.trim().chars().take(300).collect::<String>())
+        .filter(|l| !l.is_empty());
+    if let Some(l) = &location {
+        body["location"] = json!(l);
+    }
+    if let Some(d) = description.map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        body["description"] = json!(d.chars().take(8000).collect::<String>());
+    }
+    // Colour: Google gets the nearest of its 11, Vizels keeps the exact pick.
+    let picked = color.and_then(clean_hex);
+    if let Some(id) = picked.as_deref().and_then(nearest_color_id) {
+        body["colorId"] = json!(id);
+    }
+    // Reminders only matter for timed events (the notch does not alert all-day ones).
+    let own_reminders: Option<Vec<i64>> = reminders.filter(|_| !all_day).map(clean_reminders);
+    if let Some(list) = &own_reminders {
+        let overrides: Vec<_> = list
+            .iter()
+            .map(|m| json!({ "method": "popup", "minutes": m }))
+            .collect();
+        body["reminders"] = json!({ "useDefault": false, "overrides": overrides });
+    }
+    let url = format!("{CALENDARS_URL}/{}/events", enc_segment(&cal));
+    let resp = send_json(app, reqwest::Method::POST, &url, Some(&body)).await?;
+    let id = resp
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "bad_response".to_string())?
+        .to_string();
+    let st = app.state::<AppState>();
+    if let Some(c) = &picked {
+        if let Ok(conn) = st.db.lock() {
+            if let Err(e) = db::event_color_set(&conn, &id, c, util::now_ms()) {
+                eprintln!("[google] event colour not saved: {e}");
+            }
+        }
+    }
+    let settings = st.settings();
+    let (cal_color, holiday) = st
+        .google
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.calendars
+                .iter()
+                .find(|c| c.id == cal || (cal == "primary" && c.primary))
+                .map(|c| (c.color.clone(), c.holiday))
+        })
+        .unwrap_or((None, false));
+    // What the alerts use right away; the next sync re-reads the real values from Google.
+    let alert_reminders = match &own_reminders {
+        Some(list) if settings.follow_google_reminders => list.clone(),
+        Some(_) => vec![i64::from(settings.calendar_lead_minutes)],
+        None => Vec::new(),
+    };
+    let ev = CalEvent {
+        id,
+        title,
+        start,
+        end,
+        all_day,
+        location,
+        link: resp.get("htmlLink").and_then(|v| v.as_str()).map(str::to_string),
+        calendar_id: cal,
+        color: picked.clone().or(cal_color),
+        holiday,
+        reminders: alert_reminders,
+        ..CalEvent::default()
+    };
+    if let Ok(mut g) = st.google.lock() {
+        if let Some(c) = &picked {
+            g.event_colors.insert(ev.id.clone(), c.clone());
+        }
+        if !g.events.iter().any(|e| e.id == ev.id) {
+            g.events.push(ev.clone());
+            g.events
+                .sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.title.cmp(&b.title)));
+        }
+    };
+    emit_data(app);
+    st.google_wake.notify_one();
+    Ok(ev)
+}
+
 // ------------------------------------------------------------------ sync
 
 fn parse_gtime(t: &GTime) -> Option<(i64, bool)> {
@@ -868,6 +1384,11 @@ fn event_join(ev: &GEvent) -> Option<(String, &'static str)> {
     None
 }
 
+/// Google's automatic holiday calendars: `id.indonesian#holiday@group.v.calendar.google.com`.
+fn is_holiday_calendar(id: &str) -> bool {
+    id.contains("#holiday@group.v.calendar.google.com")
+}
+
 async fn fetch_calendars(app: &AppHandle) -> Result<Vec<CalendarInfo>, String> {
     let resp: CalendarListResp =
         get_json(app, CALENDAR_LIST_URL, &[("maxResults", "100")]).await?;
@@ -881,6 +1402,9 @@ async fn fetch_calendars(app: &AppHandle) -> Result<Vec<CalendarInfo>, String> {
                 .unwrap_or_else(|| c.id.clone()),
             color: c.background_color,
             primary: c.primary.unwrap_or(false),
+            holiday: is_holiday_calendar(&c.id),
+            writable: matches!(c.access_role.as_deref(), Some("owner") | Some("writer")),
+            default_reminders: popup_minutes(&c.default_reminders),
             id: c.id,
         })
         .collect();
@@ -901,22 +1425,44 @@ async fn fetch_events_of(
     let settings = app.state::<AppState>().settings();
     let lead = i64::from(settings.calendar_lead_minutes);
     let url = format!("{CALENDARS_URL}/{}/events", enc_segment(calendar_id));
-    let resp: EventsResp = get_json(
-        app,
-        &url,
-        &[
+    let holiday = is_holiday_calendar(calendar_id);
+    // Colours picked in Vizels (exact), taken once per fetch.
+    let own_colors: HashMap<String, String> = app
+        .state::<AppState>()
+        .google
+        .lock()
+        .map(|g| g.event_colors.clone())
+        .unwrap_or_default();
+
+    // Follow `nextPageToken` so a busy calendar is never cut at 250 events.
+    let mut items: Vec<GEvent> = Vec::new();
+    let mut defaults_src: Vec<GReminder> = Vec::new();
+    let mut page: Option<String> = None;
+    for n in 0..MAX_EVENT_PAGES {
+        let mut query: Vec<(&str, &str)> = vec![
             ("timeMin", window.0),
             ("timeMax", window.1),
             ("singleEvents", "true"),
             ("orderBy", "startTime"),
             ("maxResults", "250"),
-        ],
-    )
-    .await?;
-    let defaults = popup_minutes(&resp.default_reminders);
+        ];
+        if let Some(tok) = page.as_deref() {
+            query.push(("pageToken", tok));
+        }
+        let resp: EventsResp = get_json(app, &url, &query).await?;
+        if n == 0 {
+            defaults_src = resp.default_reminders;
+        }
+        items.extend(resp.items);
+        page = resp.next_page_token.filter(|t| !t.is_empty());
+        if page.is_none() {
+            break;
+        }
+    }
+    let defaults = popup_minutes(&defaults_src);
 
     let mut out = Vec::new();
-    for ev in resp.items {
+    for ev in items {
         if ev.status.as_deref() == Some("cancelled") {
             continue;
         }
@@ -926,7 +1472,9 @@ async fn fetch_events_of(
         ) else {
             continue;
         };
-        let reminders = if !settings.follow_google_reminders {
+        let reminders = if holiday {
+            Vec::new()
+        } else if !settings.follow_google_reminders {
             vec![lead]
         } else {
             match &ev.reminders {
@@ -938,6 +1486,12 @@ async fn fetch_events_of(
             }
         };
         let join = event_join(&ev);
+        // The event's own colour (picked in Vizels, else Google's), else its calendar's.
+        let ev_color = own_colors
+            .get(&ev.id)
+            .cloned()
+            .or_else(|| ev.color_id.as_deref().and_then(color_of_id))
+            .or_else(|| color.clone());
         out.push(CalEvent {
             title: ev.summary.clone().unwrap_or_else(|| "(no title)".into()),
             start: start.0,
@@ -948,7 +1502,8 @@ async fn fetch_events_of(
             join_url: join.as_ref().map(|(u, _)| u.clone()),
             join_kind: join.map(|(_, k)| k.to_string()),
             calendar_id: calendar_id.to_string(),
-            color: color.clone(),
+            color: ev_color,
+            holiday,
             reminders,
             id: ev.id,
         });
@@ -959,13 +1514,24 @@ async fn fetch_events_of(
 /// Events of the selected calendars (primary when none is picked), from
 /// today's midnight to the end of the 7th day ahead.
 async fn fetch_events(app: &AppHandle, calendars: &[CalendarInfo]) -> Result<Vec<CalEvent>, String> {
+    let from = util::day_start_ms(util::today());
+    let to = util::day_start_ms(util::today() + chrono::Duration::days(8));
+    fetch_events_between(app, calendars, from, to).await
+}
+
+/// Same as `fetch_events` for any window (the Agenda's month grid / next weeks).
+/// Holiday calendars ride along when `show_holidays` is on, ticked or not.
+async fn fetch_events_between(
+    app: &AppHandle,
+    calendars: &[CalendarInfo],
+    from: i64,
+    to: i64,
+) -> Result<Vec<CalEvent>, String> {
     let settings = app.state::<AppState>().settings();
     let now = Local::now();
-    let from = util::day_start_ms(util::today());
     let time_min = util::local_from_ms(from)
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| (now - chrono::Duration::hours(12)).to_rfc3339());
-    let to = util::day_start_ms(util::today() + chrono::Duration::days(8));
     let time_max = util::local_from_ms(to)
         .map(|d| d.to_rfc3339())
         .unwrap_or_else(|| (now + chrono::Duration::days(8)).to_rfc3339());
@@ -985,8 +1551,16 @@ async fn fetch_events(app: &AppHandle, calendars: &[CalendarInfo]) -> Result<Vec
     if ids.is_empty() {
         ids.push("primary".into());
     }
+    // Holiday calendars are not picked by hand: they follow one switch.
+    ids.retain(|id| !is_holiday_calendar(id));
+    if settings.show_holidays {
+        for c in calendars.iter().filter(|c| c.holiday) {
+            ids.push(c.id.clone());
+        }
+    }
 
     let mut out: Vec<CalEvent> = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
     let mut first_err: Option<String> = None;
     let mut ok = 0usize;
     for id in &ids {
@@ -994,7 +1568,8 @@ async fn fetch_events(app: &AppHandle, calendars: &[CalendarInfo]) -> Result<Vec
             Ok(list) => {
                 ok += 1;
                 for e in list {
-                    if !out.iter().any(|o| o.id == e.id) {
+                    // The same event can sit in two ticked calendars (invites).
+                    if seen.insert((e.id.clone(), e.start)) {
                         out.push(e);
                     }
                 }
@@ -1017,60 +1592,153 @@ async fn fetch_events(app: &AppHandle, calendars: &[CalendarInfo]) -> Result<Vec
     Ok(out)
 }
 
-async fn fetch_tasks(app: &AppHandle) -> Result<Vec<TaskItem>, String> {
+/// Events of any window, on demand (Agenda: month grid, next weeks). Nothing is
+/// polled for it: the page asks when the user moves to another month.
+pub async fn events_range(app: &AppHandle, from: i64, to: i64) -> Result<Vec<CalEvent>, String> {
+    let st = app.state::<AppState>();
+    if !st.settings().calendar_enabled {
+        return Ok(Vec::new());
+    }
+    let (connected, known) = st
+        .google
+        .lock()
+        .map(|g| (g.connected, g.calendars.clone()))
+        .unwrap_or((false, Vec::new()));
+    let to = to.min(from.saturating_add(MAX_RANGE_DAYS * 86_400_000));
+    if !connected || to <= from {
+        return Ok(Vec::new());
+    }
+    fetch_events_between(app, &known, from, to).await
+}
+
+/// Longest "no date" list the panel carries (they are not time-bound).
+const MAX_UNDATED_TASKS: usize = 120;
+const NOTES_KEEP: usize = 2000;
+
+fn to_task(t: GTask, list_name: &str, list_id: &str, today_key: &str) -> Option<TaskItem> {
+    let title = t.title.unwrap_or_default();
+    if title.trim().is_empty() {
+        return None;
+    }
+    let due = t.due.as_ref().map(|d| d.chars().take(10).collect::<String>());
+    Some(TaskItem {
+        id: t.id,
+        title,
+        overdue: due.as_deref().map_or(false, |d| d < today_key),
+        due,
+        list: list_name.to_string(),
+        list_id: list_id.to_string(),
+        notes: t.notes.unwrap_or_default().chars().take(NOTES_KEEP).collect(),
+        done: t.status.as_deref() == Some("completed"),
+    })
+}
+
+async fn fetch_task_lists(app: &AppHandle) -> Result<Vec<GTaskList>, String> {
     let lists: TaskListsResp = get_json(app, TASKLISTS_URL, &[("maxResults", "20")]).await?;
+    Ok(lists.items)
+}
+
+/// Open tasks of every list (dated ones up to the horizon, overdue included, plus undated).
+async fn fetch_tasks(app: &AppHandle) -> Result<(Vec<TaskItem>, Vec<TaskListInfo>), String> {
+    let lists = fetch_task_lists(app).await?;
     let today = util::today();
-    let tomorrow_key = util::day_key(today + chrono::Duration::days(1));
+    let horizon_key = util::day_key(today + chrono::Duration::days(TASK_HORIZON_DAYS));
     let today_key = util::day_key(today);
-    let due_max = util::local_from_ms(util::day_start_ms(today + chrono::Duration::days(2)))
-        .map(|d| d.to_rfc3339())
-        .unwrap_or_default();
 
     let mut out = Vec::new();
-    for list in lists.items {
+    let mut undated = 0usize;
+    let mut infos = Vec::new();
+    for list in lists {
+        let list_name = list.title.clone().unwrap_or_default();
+        infos.push(TaskListInfo {
+            id: list.id.clone(),
+            title: list_name.clone(),
+        });
         let url = format!(
             "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks",
             enc_segment(&list.id)
         );
-        let mut query: Vec<(&str, &str)> = vec![
-            ("showCompleted", "false"),
-            ("showHidden", "false"),
-            ("maxResults", "250"),
-        ];
-        if !due_max.is_empty() {
-            query.push(("dueMax", due_max.as_str()));
-        }
-        let tasks: TasksResp = get_json(app, &url, &query).await?;
-        let list_name = list.title.clone().unwrap_or_default();
-        for t in tasks.items {
-            if t.status.as_deref() == Some("completed") {
-                continue;
+        // Follow `nextPageToken`: a busy list is never cut at 100 tasks.
+        let mut page: Option<String> = None;
+        for _ in 0..MAX_EVENT_PAGES {
+            let mut query: Vec<(&str, &str)> = vec![
+                ("showCompleted", "false"),
+                ("showHidden", "false"),
+                ("maxResults", "100"),
+            ];
+            if let Some(tok) = page.as_deref() {
+                query.push(("pageToken", tok));
             }
-            let Some(due) = t
-                .due
-                .as_ref()
-                .map(|d| d.chars().take(10).collect::<String>())
-            else {
-                continue;
-            };
-            if due > tomorrow_key {
-                continue;
+            let resp: TasksResp = get_json(app, &url, &query).await?;
+            for t in resp.items {
+                if t.status.as_deref() == Some("completed") {
+                    continue;
+                }
+                let Some(item) = to_task(t, &list_name, &list.id, &today_key) else {
+                    continue;
+                };
+                match item.due.as_deref() {
+                    Some(d) if d > horizon_key.as_str() => continue,
+                    Some(_) => {}
+                    None => {
+                        if undated >= MAX_UNDATED_TASKS {
+                            continue;
+                        }
+                        undated += 1;
+                    }
+                }
+                out.push(item);
             }
-            let title = t.title.unwrap_or_default();
-            if title.trim().is_empty() {
-                continue;
+            page = resp.next_page_token.filter(|t| !t.is_empty());
+            if page.is_none() {
+                break;
             }
-            out.push(TaskItem {
-                id: t.id,
-                title,
-                overdue: due < today_key,
-                due: Some(due),
-                list: list_name.clone(),
-            });
         }
     }
-    out.sort_by(|a, b| a.due.cmp(&b.due).then_with(|| a.title.cmp(&b.title)));
-    Ok(out)
+    out.sort_by(|a, b| {
+        a.due
+            .is_none()
+            .cmp(&b.due.is_none())
+            .then_with(|| a.due.cmp(&b.due))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    Ok((out, infos))
+}
+
+/// Tasks finished in the last two weeks (on demand: the "Done" history of the panel).
+pub async fn tasks_done(app: &AppHandle) -> Result<Vec<TaskItem>, String> {
+    let lists = fetch_task_lists(app).await?;
+    let today_key = util::day_key(util::today());
+    let since = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
+    let mut out: Vec<(String, TaskItem)> = Vec::new();
+    for list in lists {
+        let name = list.title.clone().unwrap_or_default();
+        let url = format!(
+            "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks",
+            enc_segment(&list.id)
+        );
+        let resp: TasksResp = get_json(
+            app,
+            &url,
+            &[
+                ("showCompleted", "true"),
+                ("showHidden", "true"),
+                ("completedMin", since.as_str()),
+                ("maxResults", "100"),
+            ],
+        )
+        .await?;
+        for t in resp.items {
+            let at = t.completed.clone().unwrap_or_default();
+            if let Some(item) = to_task(t, &name, &list.id, &today_key) {
+                if item.done {
+                    out.push((at, item));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(out.into_iter().map(|(_, t)| t).take(40).collect())
 }
 
 async fn sync_once(app: &AppHandle) -> Result<(), String> {
@@ -1105,11 +1773,16 @@ async fn sync_once(app: &AppHandle) -> Result<(), String> {
     } else {
         None
     };
+    let (tasks, task_lists) = match tasks {
+        Some((t, l)) => (Some(t), Some(l)),
+        None => (None, None),
+    };
     {
         let st = app.state::<AppState>();
         if let Ok(mut g) = st.google.lock() {
             g.events = events.unwrap_or_default();
             g.tasks = tasks.unwrap_or_default();
+            g.task_lists = task_lists.unwrap_or_default();
             if let Some(c) = calendars {
                 g.calendars = c;
             }
@@ -1386,4 +2059,47 @@ pub fn join(app: &AppHandle, id: &str) -> Result<(), String> {
     }
     dismiss(app, id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_is_cleaned() {
+        assert_eq!(clean_hex("#f6bf26").as_deref(), Some("#F6BF26"));
+        assert_eq!(clean_hex("  #0B8043 ").as_deref(), Some("#0B8043"));
+        assert_eq!(clean_hex("F6BF26"), None);
+        assert_eq!(clean_hex("#F6BF2"), None);
+        assert_eq!(clean_hex("#GGGGGG"), None);
+        assert_eq!(clean_hex(""), None);
+    }
+
+    #[test]
+    fn google_colors_map_to_themselves() {
+        for (id, v) in GOOGLE_EVENT_COLORS {
+            let hex = format!("#{v:06X}");
+            assert_eq!(nearest_color_id(&hex), Some(id), "{hex}");
+            assert_eq!(color_of_id(id).as_deref(), Some(hex.as_str()));
+        }
+    }
+
+    #[test]
+    fn other_colors_get_a_close_google_color() {
+        // Pumpkin sits next to Tangerine, Mango / Citrus next to Banana, Cobalt next to Peacock.
+        assert_eq!(nearest_color_id("#EF6C00"), Some("6"));
+        assert_eq!(nearest_color_id("#F09300"), Some("5"));
+        assert_eq!(nearest_color_id("#E4C441"), Some("5"));
+        assert_eq!(nearest_color_id("#4285F4"), Some("7"));
+        assert_eq!(nearest_color_id("not a colour"), None);
+        assert_eq!(color_of_id("99"), None);
+    }
+
+    #[test]
+    fn reminders_are_sanitised() {
+        assert_eq!(clean_reminders(&[30, 10, 10, 0, -5, 99_999]), vec![10, 30]);
+        assert_eq!(clean_reminders(&[1, 2, 3, 4, 5, 6, 7]), vec![1, 2, 3, 4, 5]);
+        assert_eq!(clean_reminders(&[MAX_REMINDER_MINUTES]), vec![MAX_REMINDER_MINUTES]);
+        assert!(clean_reminders(&[]).is_empty());
+    }
 }

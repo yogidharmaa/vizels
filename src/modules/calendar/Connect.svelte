@@ -12,9 +12,9 @@
     {store.google.error ? googleErrorText(store.lang, store.google.error) : t('cal.connectHint')}
   </div>
   {#if store.google.configured}
-    <GoogleButton busy={store.google.connecting} onclick={() => store.connectGoogle()} />
+    <GoogleButton busy={store.google.connecting} onclick={() => store.connectGoogle()} oncancel={() => store.cancelConnectGoogle()} />
   {:else}
-    <button type="button" class="btn" onclick={() => store.enterSettings('calendar')}>
+    <button type="button" class="btn" onclick={() => store.enterSettings('general')}>
       <Icon name="gear" size={13} />{t('cal.openSettings')}
     </button>
   {/if}

@@ -2,13 +2,17 @@
 import { parseQuickAdd, reminderToText } from '../src/lib/quickadd';
 import { pickPrimary, popupKeyOf, pageOf, Peeker, peekStage, isCountdown, alertDurationMs, PEEK_MS } from '../src/lib/activity';
 import { parseLrc, lineAt } from '../src/lib/lyrics';
+import { ambientAt } from '../src/lib/ambient';
 import { badgeOf, extOf, isExecutable, linkLabel, normalizeUrl, linkName, fmtSize, sameTarget } from '../src/lib/attach';
 import { smoothPath, sparkPoints, reportMax, nearestIndex } from '../src/lib/chart';
 import { translate, fmtDue, fmtCountdown, fmtRingIn, googleErrorText, bucketLabel, DICT } from '../src/lib/i18n';
 import { speedParts, fmtTotal, fmtAxis, fmtTimer, fmtClockSec } from '../src/lib/format';
 import { WheelPager, type WheelInput } from '../src/lib/wheel';
 import { locateAuto, roundCoord, weatherIcon, weatherLabel } from '../src/lib/weather';
-import type { Activity, Repeat } from '../src/lib/types';
+import { addDays, addMonths, dayKey, indexByDay, inSyncWindow, mergeEvents, monthGrid, nextEvent, rangeOf, sameMonth, weekDays, weekStart } from '../src/lib/agenda';
+import { EVENT_COLORS, EVENT_COLORS_ROW1, colorName, evVars, inkOn, luminance, normHex } from '../src/lib/evcolor';
+import { MAX_LEAD_MIN, MAX_REMINDERS, addLead, normalizeLeads, removeLead, splitLead, toMinutes } from '../src/lib/remind';
+import type { Activity, CalEvent, Repeat } from '../src/lib/types';
 
 declare const process: { exitCode?: number };
 
@@ -256,17 +260,21 @@ check('axis', fmtAxis(0) === '0' && fmtAxis(512 * 1024) === '512K' && fmtAxis(4.
 
   check('wheel: one flick = one page', run(flick(1)).turns.join() === '1');
   check('wheel: slow swipe turns', run([[3, 0], [6, 0], [9, 0], [10, 0]]).turns.join() === '1');
-  const onTop = run([...flick(1).slice(0, 4), ...inertia, [45, 0, 60], [70, 0], [95, 0], [80, 0], [60, 0]]);
-  check('wheel: new swipe on top of inertia', onTop.turns.join() === '1,1', onTop.turns.join());
-  const back = run([...flick(1).slice(0, 6), [-5, 0, 120], [-20, 0], [-40, 0]]);
-  check('wheel: quick reversal', back.turns.join() === '1,-1', back.turns.join());
+  const onTop = run([...flick(1).slice(0, 4), ...inertia, [45, 0, 340], [70, 0], [95, 0], [80, 0], [60, 0]]);
+  check('wheel: new swipe after the slide, on top of inertia', onTop.turns.join() === '1,1', onTop.turns.join());
+  const back = run([...flick(1).slice(0, 6), [-5, 0, 340], [-20, 0], [-40, 0]]);
+  check('wheel: reversal after the slide', back.turns.join() === '1,-1', back.turns.join());
+  const quick = run([...flick(1).slice(0, 6), [-5, 0, 120], [-20, 0], [-40, 0]]);
+  check('wheel: a swipe during the slide is dropped, not queued', quick.turns.join() === '1', quick.turns.join());
+  const lag = run([...flick(1), [30, 0, 60], [30, 0], [30, 0], ...Array.from({ length: 6 }, (_, i) => [3, 0, i ? 8 : 250] as Ev)]);
+  check('wheel: distance during the slide is not carried over', lag.turns.join() === '1', lag.turns.join());
   const tail = run([...flick(1), [1, -2], [0, -3], [1, -2]]);
   check('wheel: tail noise on the other axis', tail.turns.join() === '1', tail.turns.join());
   const spin = run([[0, 100], [0, 300, 20], [0, 100, 20], [0, 200, 20], [0, 100, 20]]);
   check('wheel: fast mouse spin = one page', spin.turns.join() === '1', spin.turns.join());
   const steady = run(Array.from({ length: 25 }, () => [0, 100, 40] as Ev));
   check('wheel: steady spin keeps paging', steady.turns.join() === '1,1,1', steady.turns.join());
-  const two = run([[0, 100], [0, 100, 300]]);
+  const two = run([[0, 100], [0, 100, 400]]);
   check('wheel: two notches with a pause = two pages', two.turns.join() === '1,1', two.turns.join());
   const list = run([[0, 100], [0, 100, 20]], () => true);
   check('wheel: list that can scroll keeps the wheel', list.turns.length === 0 && list.passed === 2);
@@ -275,6 +283,26 @@ check('axis', fmtAxis(0) === '0' && fmtAxis(512 * 1024) === '512K' && fmtAxis(4.
   const p = new WheelPager();
   const lines = p.feed({ dx: 0, dy: 3, mode: 1, t: 5, shift: false }, () => false);
   check('wheel: line mode', lines.turn === 1);
+  // A list under the pointer: scrolls while it has room, then sits at its end.
+  const listRun = (events: Ev[], room: (n: number) => boolean) => {
+    const pg = new WheelPager();
+    let t = 1000;
+    let n = 0;
+    const turns: number[] = [];
+    for (const [dx, dy, gap = 8] of events) {
+      t += gap;
+      const out = pg.feed({ dx, dy, mode: 0, t, shift: false }, () => room(n), () => !room(n));
+      if (out.turn) turns.push(out.turn);
+      n++;
+    }
+    return turns;
+  };
+  const swipeDown = (peak: number): Ev[] => [10, 30, peak, peak, 60, 40, 25, 12, 5].map((m) => [0, m] as Ev);
+  check('wheel: scrolling a list to its end does not page', listRun(swipeDown(120), (n) => n < 4).length === 0);
+  check('wheel: a swipe right after the list ran out is still the list', listRun([...swipeDown(90), ...swipeDown(120).map((e, i) => (i === 0 ? ([0, e[1], 200] as Ev) : e))], (n) => n < 4).length === 0);
+  check('wheel: a small nudge at the end of a quiet list does not page', listRun([[0, 30, 1500], [0, 20], [0, 15]], () => false).length === 0);
+  check('wheel: a firm swipe at the end of a quiet list pages', listRun([[0, 30, 1500], [0, 60], [0, 90], [0, 70]], () => false).join() === '1');
+  check('wheel: opposite twitch at the end of a list swipe is ignored', listRun([...swipeDown(120).slice(0, 5), [0, -3], [0, 40], [0, 20]], (n) => n < 3).length === 0);
   const frantic = run(Array.from({ length: 30 }, (_, i) => [i % 2 ? -60 : 60, 0, 10] as Ev));
   check('wheel: frantic back-and-forth is rate limited', frantic.turns.length <= 3, String(frantic.turns.length));
 }
@@ -315,6 +343,122 @@ async function weatherTests() {
   check('round coord', roundCoord(-6.594449) === -6.59 && roundCoord(106.7892) === 106.79);
   check('weather icon/label', weatherIcon(0, false) === 'moon' && weatherLabel(61, 'id') === 'Hujan' && weatherLabel(2, 'en') === 'Partly cloudy');
 }
+
+// ------------------------------------------------------------ agenda
+function agendaTests() {
+  const ev = (over: Partial<CalEvent>): CalEvent => ({
+    id: 'e',
+    title: 'T',
+    start: at(12, 7, 9),
+    end: at(12, 7, 10),
+    allDay: false,
+    location: null,
+    link: null,
+    joinUrl: null,
+    joinKind: null,
+    calendarId: 'primary',
+    color: null,
+    holiday: false,
+    ...over,
+  });
+
+  // 7 Dec 2026 is a Monday; 5 Dec a Saturday.
+  check('weekStart: Saturday → Monday', fmt(weekStart(at(12, 5, 15))) === '2026-11-30 00:00', fmt(weekStart(at(12, 5, 15))));
+  check('weekStart: Monday stays', fmt(weekStart(at(12, 7, 8))) === '2026-12-07 00:00');
+  check('weekStart: Sunday → previous Monday', fmt(weekStart(at(12, 6, 23))) === '2026-11-30 00:00');
+  const wk = weekDays(at(12, 5, 15));
+  check('weekDays: 7 consecutive days', wk.length === 7 && fmt(wk[0]) === '2026-11-30 00:00' && fmt(wk[6]) === '2026-12-06 00:00');
+
+  const g = monthGrid(at(12, 15, 12));
+  check('monthGrid: 42 cells, Monday first', g.length === 42 && fmt(g[0]) === '2026-11-30 00:00', fmt(g[0]));
+  check('monthGrid: covers the whole month', g.some((d) => fmt(d) === '2026-12-01 00:00') && g.some((d) => fmt(d) === '2026-12-31 00:00'));
+  check('monthGrid: Feb 2026 starts on Monday 26 Jan', fmt(monthGrid(at(2, 10, 12))[0]) === '2026-01-26 00:00', fmt(monthGrid(at(2, 10, 12))[0]));
+  check('addMonths: Dec → Jan next year', fmt(addMonths(at(12, 31, 12), 1)) === '2027-01-01 00:00');
+  check('addMonths: Jan → Dec previous year', fmt(addMonths(at(1, 15, 12), -1)) === '2025-12-01 00:00');
+  check('addDays: across month end', fmt(addDays(at(12, 31, 15), 1)) === '2027-01-01 00:00');
+  check('addDays: never shifts the clock (DST-safe)', new Date(addDays(at(3, 28, 0), 2)).getHours() === 0);
+  check('sameMonth', sameMonth(at(12, 1, 0), at(12, 31, 23)) && !sameMonth(at(11, 30, 12), at(12, 1, 12)));
+  check('dayKey', dayKey(at(1, 5, 23, 59)) === '2026-01-05');
+
+  const [from, to] = rangeOf(wk);
+  check('rangeOf: [Mon, next Mon)', fmt(from) === '2026-11-30 00:00' && fmt(to) === '2026-12-07 00:00');
+  check('inSyncWindow: today..+7 inside', inSyncWindow(at(12, 3, 0), at(12, 11, 0), at(12, 3, 10)));
+  check('inSyncWindow: past days are outside', !inSyncWindow(at(11, 30, 0), at(12, 7, 0), at(12, 3, 10)));
+  check('inSyncWindow: next week is outside', !inSyncWindow(at(12, 7, 0), at(12, 14, 0), at(12, 3, 10)));
+
+  const timed = ev({ id: 'a', title: 'Rapat', start: at(12, 7, 9), end: at(12, 7, 10) });
+  const allDay = ev({ id: 'b', title: 'Lomba', allDay: true, start: at(12, 7, 0), end: at(12, 8, 0) });
+  const hol = ev({ id: 'h', title: 'Natal', allDay: true, holiday: true, start: at(12, 25, 0), end: at(12, 26, 0) });
+  const multi = ev({ id: 'm', title: 'Kemah', allDay: true, start: at(12, 10, 0), end: at(12, 13, 0) });
+  const idx = indexByDay([timed, allDay, hol, multi]);
+  check('indexByDay: one-day all-day does not leak into the next day', !(idx.get('2026-12-08') ?? []).some((e) => e.id === 'b'));
+  check('indexByDay: all-day sorts before timed', (idx.get('2026-12-07') ?? []).map((e) => e.id).join() === 'b,a', (idx.get('2026-12-07') ?? []).map((e) => e.id).join());
+  check('indexByDay: multi-day on each day, end exclusive', ['10', '11', '12'].every((d) => (idx.get(`2026-12-${d}`) ?? []).some((e) => e.id === 'm')) && !(idx.get('2026-12-13') ?? []).length);
+  check('indexByDay: holiday', (idx.get('2026-12-25') ?? [])[0]?.holiday === true);
+  const sameDay = indexByDay([ev({ id: 'x', title: 'Late', start: at(12, 9, 18), end: at(12, 9, 19) }), ev({ id: 'y', title: 'H', holiday: true, allDay: true, start: at(12, 9, 0), end: at(12, 10, 0) }), ev({ id: 'z', title: 'Early', start: at(12, 9, 8), end: at(12, 9, 9) })]);
+  check('indexByDay: holiday, then timed by start', (sameDay.get('2026-12-09') ?? []).map((e) => e.id).join() === 'y,z,x', (sameDay.get('2026-12-09') ?? []).map((e) => e.id).join());
+  check('indexByDay: zero-length event still lands on its day', (indexByDay([ev({ id: 'z', start: at(12, 9, 8), end: at(12, 9, 8) })]).get('2026-12-09') ?? []).length === 1);
+
+  const merged = mergeEvents([timed], [timed, allDay]);
+  check('mergeEvents: dedupe by id+start', merged.length === 2 && merged[0] === timed);
+  const inst1 = ev({ id: 'r', start: at(12, 7, 9) });
+  const inst2 = ev({ id: 'r', start: at(12, 14, 9) });
+  check('mergeEvents: same id on another date is kept', mergeEvents([inst1], [inst2]).length === 2);
+
+  const nowMs = at(12, 7, 9, 30);
+  check('nextEvent: running event wins', nextEvent([ev({ id: 'p', start: at(12, 7, 8), end: at(12, 7, 8, 30) }), timed, ev({ id: 'q', start: at(12, 7, 11), end: at(12, 7, 12) })], nowMs)?.id === 'a');
+  check('nextEvent: skips all-day and holidays', nextEvent([allDay, hol], nowMs) === null);
+  check('nextEvent: nothing left', nextEvent([ev({ start: at(12, 7, 8), end: at(12, 7, 9) })], nowMs) === null);
+}
+agendaTests();
+
+// ------------------------------------------------------------ event colours + reminders
+function colorTests() {
+  check('palette: 24 swatches, 13 on the first row', EVENT_COLORS.length === 24 && EVENT_COLORS_ROW1 === 13);
+  check('palette: every hex is valid and unique', EVENT_COLORS.every((c) => normHex(c.hex) === c.hex) && new Set(EVENT_COLORS.map((c) => c.hex)).size === 24);
+  check('palette: every swatch has a name', EVENT_COLORS.every((c) => c.name.length > 2) && new Set(EVENT_COLORS.map((c) => c.name)).size === 24);
+  check('normHex: short form and case', normHex('#abc') === '#AABBCC' && normHex(' #f6bf26 ') === '#F6BF26');
+  check('normHex: junk → null', normHex('red') === null && normHex('#12345') === null && normHex('') === null && normHex(null) === null && normHex(undefined) === null);
+  check('colorName: known and unknown', colorName('#7986cb') === 'Lavender' && colorName('#123456') === null && colorName(null) === null);
+  check('luminance: black 0, white 1', luminance('#000000') === 0 && Math.abs(luminance('#ffffff') - 1) < 1e-9);
+  check('inkOn: white on deep colours', inkOn('#3F51B5') === '#fff' && inkOn('#0B8043') === '#fff' && inkOn('#D50000') === '#fff' && inkOn('#616161') === '#fff');
+  check('inkOn: dark on light colours', inkOn('#F6BF26') !== '#fff' && inkOn('#E4C441') !== '#fff' && inkOn('#C0CA33') !== '#fff' && inkOn('#F09300') !== '#fff');
+  check('inkOn: no colour → white', inkOn(null) === '#fff' && inkOn('nope') === '#fff');
+  const vars = evVars('#039be5');
+  check('evVars: exposes colour, ink, halo and fg', vars.includes('--ev:#039BE5') && vars.includes('--ev-ink:') && vars.includes('--ev-halo:') && vars.includes('--ev-fg:'));
+  check('evVars: empty for no / bad colour', evVars(null) === '' && evVars('x') === '');
+}
+colorTests();
+
+function remindTests() {
+  check('toMinutes: units', toMinutes(10, 'min') === 10 && toMinutes(2, 'hour') === 120 && toMinutes(1, 'day') === 1440 && toMinutes(1, 'week') === 10080);
+  check('toMinutes: 4 weeks is the limit', toMinutes(4, 'week') === MAX_LEAD_MIN && toMinutes(5, 'week') === 0 && toMinutes(29, 'day') === 0);
+  check('toMinutes: junk → 0', toMinutes(0, 'min') === 0 && toMinutes(-5, 'hour') === 0 && toMinutes(NaN, 'day') === 0);
+  const s = (m: number) => JSON.stringify(splitLead(m));
+  check('splitLead: biggest even unit', s(90) === '{"n":90,"unit":"min"}' && s(120) === '{"n":2,"unit":"hour"}' && s(1440) === '{"n":1,"unit":"day"}' && s(10080) === '{"n":1,"unit":"week"}' && s(2880) === '{"n":2,"unit":"day"}');
+  check('splitLead: 1500 min (25 h) stays hours', s(1500) === '{"n":25,"unit":"hour"}');
+  check('normalizeLeads: sorted, unique, valid only', normalizeLeads([30, 10, 10, 0, -4, 5.5, 99999]).join() === '10,30');
+  check('normalizeLeads: capped at 5', normalizeLeads([1, 2, 3, 4, 5, 6, 7]).length === MAX_REMINDERS);
+  check('addLead: adds in order, ignores duplicates', addLead([30], 10).join() === '10,30' && addLead([10, 30], 10).join() === '10,30');
+  check('addLead: invalid or full list is left alone', addLead([10], 0).join() === '10' && addLead([1, 2, 3, 4, 5], 6).join() === '1,2,3,4,5');
+  check('removeLead', removeLead([10, 30, 60], 30).join() === '10,60' && removeLead([10], 99).join() === '10');
+}
+remindTests();
+
+// ----------------------------------------------------------------- resting notch rotation
+function ambientTests() {
+  const SONG = 30_000;
+  const HOLD = 6_000;
+  const slots = ['song', 'clock', 'weather'] as const;
+  const at = (ms: number) => ambientAt([...slots], SONG, HOLD, ms);
+  check('ambient: the song comes first and stays its full time', at(0) === 'song' && at(29_999) === 'song');
+  check('ambient: then each widget for the hold time, in order', at(30_000) === 'clock' && at(35_999) === 'clock' && at(36_000) === 'weather' && at(41_999) === 'weather');
+  check('ambient: the list repeats', at(42_000) === 'song' && at(42_000 + 30_000) === 'clock');
+  check('ambient: song alone = always the song', ambientAt(['song'], SONG, HOLD, 123_456) === 'song' && ambientAt([], SONG, HOLD, 5) === 'song');
+  check('ambient: order follows the list (song need not be first)', ambientAt(['clock', 'song'], SONG, HOLD, 0) === 'clock' && ambientAt(['clock', 'song'], SONG, HOLD, 6_000) === 'song');
+  check('ambient: a clock set back (negative elapsed) still lands on a widget', ['song', 'clock', 'weather'].includes(at(-1_000)));
+}
+ambientTests();
 
 void weatherTests()
   .catch((e) => check('weather tests ran', false, String(e)))

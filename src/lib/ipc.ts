@@ -5,6 +5,7 @@ import type {
   Activity,
   Attachment,
   AttachmentDraft,
+  CalEvent,
   GoogleData,
   GoogleStatus,
   HitRect,
@@ -16,6 +17,7 @@ import type {
   ReportMode,
   Settings,
   SpeedSnapshot,
+  TaskItem,
   TimerMode,
   TimerView,
   UpdateInfo,
@@ -53,6 +55,8 @@ export const api = {
     invoke<Reminder>('reminder_add', { title, dueAt, repeat, attachments }),
   reminderUpdate: (id: number, title: string, dueAt: number, repeat: Repeat, attachments: AttachmentDraft[]) =>
     invoke<void>('reminder_update', { id, title, dueAt, repeat, attachments }),
+  /** Send the reminder to Google Tasks (`on`) or remove its copy there. */
+  reminderGoogle: (id: number, on: boolean) => invoke<void>('reminder_google', { id, on }),
   reminderDelete: (id: number) => invoke<void>('reminder_delete', { id }),
   reminderComplete: (id: number) => invoke<void>('reminder_complete', { id }),
   reminderSnooze: (id: number, minutes: number | null = null) => invoke<void>('reminder_snooze', { id, minutes }),
@@ -72,7 +76,50 @@ export const api = {
 
   googleStatus: () => invoke<GoogleStatus>('google_status'),
   googleData: () => invoke<GoogleData>('google_data'),
+  /** Events of [from, to) in ms, read on demand (month grid / next weeks). */
+  googleEventsRange: (from: number, to: number) => invoke<CalEvent[]>('google_events_range', { from, to }),
+  /** Tick a Google task off (or back on). Rejects with `scope` until Google is reconnected. */
+  googleTaskDone: (listId: string, taskId: string, done: boolean) =>
+    invoke<void>('google_task_done', { listId, taskId, done }),
+  /** Add a Google task; `due` = local day `YYYY-MM-DD`. */
+  googleTaskAdd: (title: string, due: string | null, listId: string | null = null, notes: string | null = null) =>
+    invoke<TaskItem>('google_task_add', { title, due, listId, notes }),
+  /** Edit a task; `due` null clears the date. */
+  googleTaskUpdate: (listId: string, taskId: string, title: string, due: string | null, notes: string) =>
+    invoke<void>('google_task_update', { listId, taskId, title, due, notes }),
+  googleTaskDelete: (listId: string, taskId: string) => invoke<void>('google_task_delete', { listId, taskId }),
+  /** Tasks finished in the last two weeks. */
+  googleTasksDone: () => invoke<TaskItem[]>('google_tasks_done'),
+  /**
+   * Add a Calendar event (`calendarId` null = primary). Times in ms; all-day `end` is exclusive.
+   * `color` is `#RRGGBB` (null = the calendar's colour); `reminders` are pop-ups in minutes
+   * before the start (null = the calendar's defaults, `[]` = none).
+   */
+  googleEventAdd: (
+    calendarId: string | null,
+    title: string,
+    start: number,
+    end: number,
+    allDay: boolean,
+    location: string | null,
+    description: string | null,
+    color: string | null,
+    reminders: number[] | null,
+  ) =>
+    invoke<CalEvent>('google_event_add', {
+      calendarId,
+      title,
+      start,
+      end,
+      allDay,
+      location,
+      description,
+      color,
+      reminders,
+    }),
   googleConnect: () => invoke<GoogleStatus>('google_connect'),
+  /** Stops waiting for the browser sign-in (tab closed / changed mind). */
+  googleConnectCancel: () => invoke<void>('google_connect_cancel'),
   googleDisconnect: () => invoke<GoogleStatus>('google_disconnect'),
   googleSyncNow: (force: boolean) => invoke<void>('google_sync_now', { force }),
 

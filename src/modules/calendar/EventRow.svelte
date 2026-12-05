@@ -37,10 +37,10 @@
   }
 </script>
 
-<div class="ev" class:live class:soon class:past>
+<div class="ev row-card" class:live class:soon class:past>
   <button type="button" class="hit" disabled={!ev.link} onclick={open}>
     <span class="time num">{ev.allDay ? '•' : fmtClock(ev.start)}</span>
-    <span class="bar" style:background={ev.color ?? undefined}></span>
+    <span class="dot" style:background={ev.color ?? undefined}></span>
     <span class="main">
       <span class="ttl ellipsis">{ev.title}</span>
       <span class="meta ellipsis">
@@ -49,7 +49,7 @@
     </span>
   </button>
   {#if join && ev.joinUrl}
-    <button type="button" class="join" onclick={() => ev.joinUrl && store.joinMeeting(ev.joinUrl)}>
+    <button type="button" class="btn-grad join" onclick={() => ev.joinUrl && store.joinMeeting(ev.joinUrl)}>
       <Icon name="video" size={12} stroke={2.2} />{t('cal.join')}
     </button>
   {/if}
@@ -60,11 +60,6 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    border-radius: 12px;
-    transition: background 0.16s;
-  }
-  .ev:hover {
-    background: #121215;
   }
   .ev.past {
     opacity: 0.5;
@@ -75,8 +70,8 @@
     gap: 9px;
     flex: 1;
     min-width: 0;
-    height: 40px;
-    padding: 0 6px 0 2px;
+    height: 44px;
+    padding: 0 6px 0 10px;
     text-align: left;
   }
   .hit:disabled {
@@ -89,12 +84,12 @@
     font: 600 12px/1 var(--font);
     color: var(--txt2);
   }
-  .bar {
+  .dot {
     flex: none;
-    width: 3px;
-    height: 26px;
-    border-radius: 2px;
-    background: #2a2a30;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--blue-rim);
   }
   .main {
     display: flex;
@@ -129,19 +124,6 @@
     color: var(--dim);
   }
   .join {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex: none;
-    height: 24px;
-    margin-right: 6px;
-    padding: 0 10px 0 8px;
-    border-radius: 12px;
-    background: var(--green-hi);
-    color: #fff;
-    font: 600 11.5px/1 var(--font);
-  }
-  .join:hover {
-    background: var(--green);
+    margin-right: 8px;
   }
 </style>

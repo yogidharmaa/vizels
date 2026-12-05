@@ -90,6 +90,29 @@ jobs:
             Pasang: unduh `Vizels___VERSION___x64-setup.exe` di bawah lalu jalankan.
             Kalau Windows menampilkan "Windows protected your PC", klik **More info → Run anyway** (installer belum bertanda tangan resmi).
             Sudah memakai Vizels? Pembaruan masuk otomatis dari dalam aplikasi.
+
+            ## What's new in __VERSION__
+
+            **Calendar & Tasks**
+            - Event and task forms keep separate drafts. Switching tabs no longer discards what you typed, and saving one asks about the other draft.
+            - Incoming notifications and alerts no longer wipe a form you're filling in.
+            - Smoother "discard changes" confirmation card.
+
+            **Notch**
+            - While music plays without lyrics, the notch rotates between the song, clock, agenda, weather and more. Order and display time are configurable in Settings → Look.
+            - A new song waits for its turn instead of abruptly replacing the widget on screen.
+            - Refined clock widget, and fixed margins so text is no longer clipped.
+            - The notch position option is removed: Vizels always sits at top center.
+
+            **Home**
+            - Dismissed notifications slide away to the right (Clear all staggers them).
+
+            **Google**
+            - Google sign-in moved to Settings → General, plus a "Connect Google" button on Home for new users.
+            - Waiting for the browser login can now be cancelled, so it no longer hangs if you close the tab.
+
+            **Fixes**
+            - Very fast scrolling no longer breaks the layout (from 1.0.6).
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true
