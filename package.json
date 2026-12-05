@@ -1,7 +1,7 @@
 {
   "name": "vizels",
   "private": true,
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Vizels — notch widget for Windows: reminders, calendar, media, focus timer and network speed. By YogiDharma",
   "type": "module",
   "scripts": {
