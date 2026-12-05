@@ -43,16 +43,20 @@ Repo: https://github.com/yogidharmaa/vizels (PUBLIK). Rancangan lengkap, keputus
   Google Tasks API hanya menyimpan tanggal (jam dibuang): jam, ulangi, link, dan nama file masuk ke `notes`.
   Id tugas disimpan di kolom `gtask_id`/`gtask_list` tabel `reminders`; selesai/hapus di Vizels ikut ke Google (satu arah).
 
-## Status (5 Des 2026)
+## Status (6 Des 2026)
 - 1.0.5: updater (`tauri-plugin-updater` + GitHub Releases), halaman login Google baru (`src-tauri/src/oauth_page.html`),
   situs `site/` (beranda + privasi) via GitHub Pages (`pages.yml`), scroll panel ditulis ulang (`src/lib/wheel.ts`).
 - Kunci updater dibuat ulang (password lama tidak cocok); tag `v1.0.5` dibuat ulang → cek apakah "Rilis Vizels" hijau
   dan Releases berisi `latest.json`.
 - Situs Pages sempat gagal ("Deployment failed"); repo sudah Public, environment `github-pages` mengizinkan `main`.
   Cek https://yogidharmaa.github.io/vizels/.
-- Patch 1.0.6 (scroll sangat cepat merusak layout: `{#each [store.activePage] as page (page)}` di Pager, jeda 140 ms
-  `minGapMs`) sudah ada di kode, **belum dirilis** → rilis dengan `scripts\release.ps1 1.0.6`, lalu uji updater dari
-  Pengaturan → Umum → Cek sekarang.
+- 1.0.6: patch scroll sangat cepat (`{#each [store.activePage] as page (page)}` di Pager, jeda 140 ms `minGapMs`).
+- 1.0.7 (6 Des 2026, sudah dirilis): draf Acara/Tugas terpisah + prompt "simpan juga yang lain", notifikasi tidak
+  menghapus draf, animasi hapus notifikasi di Beranda, login Google di Pengaturan → Umum + pil di Beranda + Batal,
+  rotasi widget notch saat musik tanpa lirik (`mediaRotate*`), widget jam baru, padding notch kecil + line-height
+  judul (descender tidak terpotong), pilihan Posisi dihapus. Catatan rilis ada di `releaseBody` `release.yml`
+  (tertulis tetap per versi → ganti isinya tiap rilis).
+- Sisa data uji di Google: acara "Rapat event" dan tugas "probe" (hapus manual kalau masih ada).
 
 ## Berikutnya
 1. Google Production tanpa verifikasi: Branding (homepage `https://yogidharmaa.github.io/vizels/`, privacy
