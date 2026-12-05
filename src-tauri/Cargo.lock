@@ -1876,8 +1876,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "island"
-version = "4.0.0"
+name = "vizels"
+version = "1.0.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",

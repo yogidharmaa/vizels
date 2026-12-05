@@ -1,5 +1,5 @@
 <script lang="ts">
-  // One reminder: round "done" check, title, due + repeat; edit / delete when full.
+  // One reminder: round "done" check, title, due + repeat, 📎 n. Click = edit.
   import { store, t } from '../../lib/state.svelte';
   import { fmtDue } from '../../lib/i18n';
   import type { Reminder } from '../../lib/types';
@@ -7,14 +7,14 @@
 
   interface Props {
     r: Reminder;
-    full?: boolean;
   }
 
-  let { r, full = false }: Props = $props();
+  let { r }: Props = $props();
 
   const due = $derived(r.snoozedUntil ?? r.dueAt);
   const overdue = $derived(due <= store.now);
   const soon = $derived(!overdue && due - store.now < 15 * 60_000);
+  const missing = $derived(r.attachments.some((a) => a.missing));
   // A repeating reminder comes back with a new due time: the row resets itself.
   let doneFor = $state<number | null>(null);
   const done = $derived(doneFor === r.dueAt);
@@ -26,56 +26,58 @@
   }
 </script>
 
-<div class="rr" class:full class:done>
-  <button type="button" class="chk" class:overdue title={t('rem.done')} aria-label={t('rem.done')} onclick={complete}>
+<div class="rr" class:done>
+  <button type="button" class="chk" class:overdue class:soon title={t('rem.done')} aria-label={t('rem.done')} onclick={complete}>
     <Icon name="check" size={12} stroke={3} />
   </button>
-  <div class="main">
-    <div class="ttl ellipsis">{r.title}</div>
-    <div class="meta">
+  <button type="button" class="main" title={t('rem.edit')} onclick={() => store.openForm(r)}>
+    <span class="ttl ellipsis">{r.title}</span>
+    <span class="meta">
       <span class="due num" class:overdue class:soon>{fmtDue(store.lang, due, store.now)}</span>
       {#if r.snoozedUntil}<span class="badge"><Icon name="snooze" size={10} stroke={2.4} /></span>{/if}
       {#if r.repeat !== 'none'}
         <span class="badge"><Icon name="repeat" size={10} stroke={2.4} />{t(`rep.${r.repeat}`)}</span>
       {/if}
-    </div>
-  </div>
-  {#if full}
-    <div class="acts">
-      <button type="button" class="ab" title={t('rem.edit')} aria-label={t('rem.edit')} onclick={() => store.openQuickAdd(r)}>
-        <Icon name="edit" size={13} />
-      </button>
-      <button
-        type="button"
-        class="ab del"
-        title={t('rem.delete')}
-        aria-label={t('rem.delete')}
-        onclick={() => store.askDeleteReminder(r)}
-      >
-        <Icon name="trash" size={13} />
-      </button>
-    </div>
+    </span>
+  </button>
+  {#if r.attachments.length}
+    <span class="files" class:warn={missing} title={t('rem.files', { n: r.attachments.length })}>
+      <Icon name="clip" size={11} stroke={2.4} />{r.attachments.length}
+    </span>
   {/if}
+  <div class="acts">
+    <button type="button" class="ab" title={t('rem.edit')} aria-label={t('rem.edit')} onclick={() => store.openForm(r)}>
+      <Icon name="edit" size={13} />
+    </button>
+    <button
+      type="button"
+      class="ab del"
+      title={t('rem.delete')}
+      aria-label={t('rem.delete')}
+      onclick={() => store.askDeleteReminder(r)}
+    >
+      <Icon name="trash" size={13} />
+    </button>
+  </div>
 </div>
 
 <style>
   .rr {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 10px;
-    height: 36px;
-    padding: 0 8px 0 6px;
-    border-radius: 12px;
+    gap: 12px;
+    height: 46px;
+    padding: 0 8px 0 10px;
+    border-radius: 13px;
+    background: #0e0e11;
     transition:
       background 0.16s,
       opacity 0.25s,
       transform 0.25s;
   }
   .rr:hover {
-    background: #121215;
-  }
-  .rr.full {
-    height: 44px;
+    background: #141418;
   }
   .rr.done {
     opacity: 0.35;
@@ -85,18 +87,21 @@
     display: grid;
     place-items: center;
     flex: none;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border-radius: 50%;
     color: transparent;
-    box-shadow: inset 0 0 0 1.6px #3f3f46;
+    box-shadow: inset 0 0 0 1.8px #3f3f46;
     transition:
       background 0.16s,
       color 0.16s,
       box-shadow 0.16s;
   }
+  .chk.soon {
+    box-shadow: inset 0 0 0 1.8px var(--teal);
+  }
   .chk.overdue {
-    box-shadow: inset 0 0 0 1.6px var(--yel);
+    box-shadow: inset 0 0 0 1.8px var(--yel);
   }
   .chk:hover,
   .done .chk {
@@ -105,11 +110,15 @@
     box-shadow: none;
   }
   .main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     flex: 1;
     min-width: 0;
+    text-align: left;
   }
   .ttl {
-    font: 600 12.5px/1.2 var(--font);
+    font: 600 13px/1.2 var(--font);
     color: var(--txt);
   }
   .done .ttl {
@@ -119,11 +128,10 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-top: 2px;
   }
   .due {
     font: 400 11.5px/1.2 var(--font);
-    color: var(--muted);
+    color: var(--txt2);
   }
   .due.soon {
     color: var(--teal);
@@ -141,21 +149,45 @@
     font: 600 10px/1.4 var(--font);
     color: var(--txt2);
   }
+  .files {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 11px;
+    background: #18181c;
+    font: 600 11px/1 var(--font);
+    color: var(--txt2);
+  }
+  .files.warn {
+    color: #fde68a;
+    background: #2a1f06;
+  }
   .acts {
+    position: absolute;
+    right: 6px;
+    top: 50%;
     display: flex;
     gap: 2px;
+    padding-left: 18px;
+    transform: translateY(-50%);
+    background: linear-gradient(90deg, transparent, #141418 16px);
     opacity: 0;
+    pointer-events: none;
     transition: opacity 0.16s;
   }
   .rr:hover .acts,
   .acts:focus-within {
     opacity: 1;
+    pointer-events: auto;
   }
   .ab {
     display: grid;
     place-items: center;
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     border-radius: 8px;
     color: var(--txt2);
   }

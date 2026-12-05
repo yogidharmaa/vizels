@@ -9,9 +9,12 @@ use tokio::sync::Notify;
 
 use crate::activity::ActivityBus;
 use crate::google::GoogleState;
-use crate::island::IslandState;
+use crate::lyrics::LyricsState;
+use crate::media::MediaArt;
+use crate::notch::NotchState;
 use crate::settings::Settings;
 use crate::speed::SpeedShared;
+use crate::timer::TimerState;
 use crate::{db, util};
 
 /// Small bits of state that survive restarts (stored as JSON under `kv.state`).
@@ -20,7 +23,7 @@ use crate::{db, util};
 pub struct Persisted {
     pub session_recv: u64,
     pub session_sent: u64,
-    /// Window position (physical px) when the island is not docked.
+    /// Window position (physical px) for the `free` placement.
     pub home_x: Option<i32>,
     pub home_y: Option<i32>,
 }
@@ -28,16 +31,20 @@ pub struct Persisted {
 pub struct AppState {
     pub db: Mutex<Connection>,
     pub settings: RwLock<Settings>,
-    /// `true` when no settings were stored yet (used for the one-time V.3 import).
+    /// `true` when no settings were stored yet (first start).
     pub first_run: bool,
     /// Started with `--autostart` (Windows login): skip the splash.
     pub autostart: bool,
     pub bus: ActivityBus,
     pub speed: Mutex<SpeedShared>,
-    pub island: Mutex<IslandState>,
+    pub notch: Mutex<NotchState>,
     pub google: Mutex<GoogleState>,
     pub google_wake: Notify,
     pub reminders_wake: Notify,
+    pub timer: Mutex<TimerState>,
+    pub timer_wake: Notify,
+    pub media_art: Mutex<MediaArt>,
+    pub lyrics: Mutex<LyricsState>,
     pub persisted: Mutex<Persisted>,
 }
 
@@ -45,7 +52,7 @@ impl AppState {
     pub fn init(app: &AppHandle) -> Result<Self, String> {
         let dir = app.path().app_data_dir().map_err(util::err)?;
         std::fs::create_dir_all(&dir).map_err(util::err)?;
-        let conn = db::open(&dir.join("island.db")).map_err(util::err)?;
+        let conn = db::open(&dir.join("vizels.db")).map_err(util::err)?;
 
         let stored = db::kv_get(&conn, "settings");
         let first_run = stored.is_none();
@@ -76,10 +83,14 @@ impl AppState {
             autostart,
             bus: ActivityBus::new(app.clone()),
             speed: Mutex::new(speed),
-            island: Mutex::new(IslandState::default()),
+            notch: Mutex::new(NotchState::default()),
             google: Mutex::new(google),
             google_wake: Notify::new(),
             reminders_wake: Notify::new(),
+            timer: Mutex::new(TimerState::default()),
+            timer_wake: Notify::new(),
+            media_art: Mutex::new(MediaArt::default()),
+            lyrics: Mutex::new(LyricsState::default()),
             persisted: Mutex::new(persisted),
         })
     }

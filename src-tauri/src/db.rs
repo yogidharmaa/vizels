@@ -1,10 +1,12 @@
-//! SQLite storage: key/value state, hourly usage, per-app activity, reminders.
+//! SQLite storage: key/value state, hourly usage, per-app activity, reminders
+//! (+ attachment references) and the lyrics cache.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+use crate::attachments::{Attachment, AttachmentRow};
 use crate::reminders::Reminder;
 
 const SCHEMA: &str = r#"
@@ -37,6 +39,27 @@ CREATE TABLE IF NOT EXISTS reminders (
     created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_active ON reminders (done, due_at);
+CREATE TABLE IF NOT EXISTS reminder_attachments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    reminder_id   INTEGER NOT NULL,
+    kind          TEXT    NOT NULL,
+    target        TEXT    NOT NULL,
+    name          TEXT    NOT NULL,
+    size          INTEGER,
+    mtime         INTEGER,
+    volume_serial INTEGER,
+    file_index    INTEGER,
+    added_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attach_reminder ON reminder_attachments (reminder_id);
+CREATE TABLE IF NOT EXISTS lyrics_cache (
+    track_key    TEXT PRIMARY KEY,
+    synced       TEXT,
+    plain        TEXT,
+    source       TEXT    NOT NULL,
+    instrumental INTEGER NOT NULL DEFAULT 0,
+    fetched_at   INTEGER NOT NULL
+);
 "#;
 
 pub type Usage = HashMap<(String, u32), (u64, u64)>;
@@ -314,6 +337,7 @@ fn row_to_reminder(r: &Row<'_>) -> rusqlite::Result<Reminder> {
         fired_at: r.get(5)?,
         snoozed_until: r.get(6)?,
         created_at: r.get(7)?,
+        attachments: Vec::new(),
     })
 }
 
@@ -398,5 +422,160 @@ pub fn reminder_snooze(conn: &Connection, id: i64, until: i64) -> rusqlite::Resu
 
 pub fn reminder_delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM reminders WHERE id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM reminder_attachments WHERE reminder_id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- attachments
+
+const ATTACH_COLS: &str =
+    "id, reminder_id, kind, target, name, size, mtime, volume_serial, file_index";
+
+fn row_to_attachment(r: &Row<'_>) -> rusqlite::Result<AttachmentRow> {
+    Ok(AttachmentRow {
+        id: r.get(0)?,
+        reminder_id: r.get(1)?,
+        kind: r.get(2)?,
+        target: r.get(3)?,
+        name: r.get(4)?,
+        size: r.get(5)?,
+        mtime: r.get(6)?,
+        volume_serial: r.get(7)?,
+        file_index: r.get(8)?,
+    })
+}
+
+/// Every attachment of the given reminders (in insertion order).
+pub fn attachments_all(conn: &Connection) -> rusqlite::Result<Vec<AttachmentRow>> {
+    let sql = format!("SELECT {ATTACH_COLS} FROM reminder_attachments ORDER BY id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], row_to_attachment)?;
+    rows.collect()
+}
+
+pub fn attachments_for(conn: &Connection, reminder_id: i64) -> rusqlite::Result<Vec<AttachmentRow>> {
+    let sql = format!(
+        "SELECT {ATTACH_COLS} FROM reminder_attachments WHERE reminder_id = ?1 ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![reminder_id], row_to_attachment)?;
+    rows.collect()
+}
+
+pub fn attachment_get(conn: &Connection, id: i64) -> rusqlite::Result<Option<AttachmentRow>> {
+    let sql = format!("SELECT {ATTACH_COLS} FROM reminder_attachments WHERE id = ?1");
+    conn.query_row(&sql, params![id], row_to_attachment)
+        .optional()
+}
+
+pub fn attachment_insert(
+    conn: &Connection,
+    row: &AttachmentRow,
+    now: i64,
+) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO reminder_attachments
+            (reminder_id, kind, target, name, size, mtime, volume_serial, file_index, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            row.reminder_id,
+            row.kind,
+            row.target,
+            row.name,
+            row.size,
+            row.mtime,
+            row.volume_serial,
+            row.file_index,
+            now
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// A moved / renamed file was found again (or the user picked a new location).
+pub fn attachment_relocate(
+    conn: &Connection,
+    id: i64,
+    target: &str,
+    name: &str,
+    size: Option<i64>,
+    volume_serial: Option<i64>,
+    file_index: Option<i64>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE reminder_attachments
+            SET target = ?2, name = ?3, size = ?4, volume_serial = ?5, file_index = ?6
+          WHERE id = ?1",
+        params![id, target, name, size, volume_serial, file_index],
+    )?;
+    Ok(())
+}
+
+pub fn attachment_delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM reminder_attachments WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Public shape with the `missing` flag filled in by the caller.
+pub fn attachment_public(row: &AttachmentRow, missing: bool) -> Attachment {
+    Attachment {
+        id: row.id,
+        reminder_id: row.reminder_id,
+        kind: row.kind.clone(),
+        target: row.target.clone(),
+        name: row.name.clone(),
+        size: row.size,
+        missing,
+    }
+}
+
+// ---------------------------------------------------------------- lyrics cache
+
+pub struct LyricsRow {
+    pub synced: Option<String>,
+    pub plain: Option<String>,
+    pub source: String,
+    pub instrumental: bool,
+    pub fetched_at: i64,
+}
+
+pub fn lyrics_get(conn: &Connection, key: &str) -> Option<LyricsRow> {
+    conn.query_row(
+        "SELECT synced, plain, source, instrumental, fetched_at FROM lyrics_cache WHERE track_key = ?1",
+        params![key],
+        |r| {
+            Ok(LyricsRow {
+                synced: r.get(0)?,
+                plain: r.get(1)?,
+                source: r.get(2)?,
+                instrumental: r.get::<_, i64>(3)? != 0,
+                fetched_at: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn lyrics_put(conn: &Connection, key: &str, row: &LyricsRow) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO lyrics_cache (track_key, synced, plain, source, instrumental, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(track_key) DO UPDATE SET
+            synced = excluded.synced, plain = excluded.plain, source = excluded.source,
+            instrumental = excluded.instrumental, fetched_at = excluded.fetched_at",
+        params![
+            key,
+            row.synced,
+            row.plain,
+            row.source,
+            i64::from(row.instrumental),
+            row.fetched_at
+        ],
+    )?;
     Ok(())
 }

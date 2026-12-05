@@ -4,9 +4,16 @@
     checked: boolean;
     label?: string;
     disabled?: boolean;
+    /** For switches that act at once instead of being bound (page list…). */
+    onchange?: (v: boolean) => void;
   }
 
-  let { checked = $bindable(), label = '', disabled = false }: Props = $props();
+  let { checked = $bindable(), label = '', disabled = false, onchange }: Props = $props();
+
+  function flip() {
+    checked = !checked;
+    onchange?.(checked);
+  }
 </script>
 
 <button
@@ -17,7 +24,7 @@
   aria-checked={checked}
   aria-label={label}
   {disabled}
-  onclick={() => (checked = !checked)}
+  onclick={flip}
 >
   <span class="knob"></span>
 </button>

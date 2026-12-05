@@ -4,15 +4,23 @@ export type Lang = 'id' | 'en';
 export type SpeedUnit = 'KB/s' | 'MB/s' | 'Kbps' | 'Mbps';
 export type Repeat = 'none' | 'daily' | 'weekly' | 'weekdays';
 export type Anchor = 'top' | 'bottom';
+export type Shape = 'notch' | 'pill';
 export type ReportMode = 'daily' | 'weekly' | 'monthly';
-export type ModuleId = 'speed' | 'reminders' | 'calendar' | 'media';
+/** Dot-scroll pages of the expanded notch. */
+export type PageId = 'home' | 'reminders' | 'calendar' | 'media' | 'timer' | 'speed';
+export type Position = 'top' | 'top-float' | 'top-right' | 'bottom' | 'free';
+export type FaceLeft = 'clockDate' | 'clock' | 'speed' | 'today';
+export type FaceRight = 'next' | 'speed' | 'today' | 'none';
+export type LyricsSource = 'both' | 'lrclib' | 'local';
 export type ViewName =
   | 'splash'
+  | 'welcome'
   | 'compact'
   | 'expanded'
   | 'full'
   | 'settings'
-  | 'quickadd'
+  | 'form'
+  | 'drop'
   | 'toast'
   | 'confirm'
   | 'alert'
@@ -20,24 +28,57 @@ export type ViewName =
 
 export interface Settings {
   language: Lang;
-  hoverExpand: boolean;
-  dockTop: boolean;
   splashEnabled: boolean;
   launchAtLogin: boolean;
+  onboarded: boolean;
+  shortcutQuick: string;
+
+  position: Position;
+  slim: boolean;
+  hoverExpand: boolean;
+  tuck: boolean;
+  edgeGlow: boolean;
+  updateAuto: boolean;
+  weatherEnabled: boolean;
+  weatherAuto: boolean;
+  weatherCity: string;
+  faceLeft: FaceLeft;
+  faceRight: FaceRight;
+  pages: PageId[];
+  reduceMotion: boolean;
+
   alertPulse: boolean;
   alertPopup: boolean;
   downWarnVal: number;
   downWarnUnit: SpeedUnit;
   upWarnVal: number;
   upWarnUnit: SpeedUnit;
+
   reminderWindowsNotify: boolean;
   snoozeMinutes: number;
+  pomodoroFocus: number;
+  pomodoroBreak: number;
+  pomodoroLongBreak: number;
+  pomodoroRounds: number;
+
   googleClientId: string;
   googleClientSecret: string;
   calendarEnabled: boolean;
   tasksEnabled: boolean;
   calendarLeadMinutes: number;
+  calendarIds: string[];
+  followGoogleReminders: boolean;
+  showPastEvents: boolean;
+  joinButton: boolean;
+  joinLeadMinutes: number;
+
   mediaEnabled: boolean;
+  lyricsEnabled: boolean;
+  lyricsConsent: boolean;
+  lyricsSource: LyricsSource;
+  lyricsInNotch: boolean;
+  lyricsFolder: string;
+  lyricsOffsetMs: number;
 }
 
 export interface SpeedTick {
@@ -76,11 +117,11 @@ export interface UsageReport {
   month: number;
 }
 
-export type ActivitySlot = 'primary' | 'bubble' | 'none';
+export type ActivitySlot = 'primary' | 'none';
 
 export interface Activity {
   id: string;
-  source: 'speed' | 'reminder' | 'calendar' | 'tasks' | 'media' | 'system';
+  source: 'speed' | 'reminder' | 'calendar' | 'tasks' | 'media' | 'timer' | 'system' | 'update';
   kind: string;
   title: string;
   subtitle: string | null;
@@ -98,6 +139,28 @@ export interface Activity {
   updatedAt: number;
 }
 
+export type AttachKind = 'file' | 'folder' | 'link';
+
+export interface Attachment {
+  id: number;
+  reminderId: number;
+  kind: AttachKind;
+  /** Absolute path or URL. */
+  target: string;
+  name: string;
+  size: number | null;
+  missing: boolean;
+}
+
+/** An attachment in the reminder form (saved ones keep their `id`). */
+export interface AttachmentDraft {
+  kind: AttachKind;
+  target: string;
+  name?: string | null;
+  size?: number | null;
+  id?: number | null;
+}
+
 export interface Reminder {
   id: number;
   title: string;
@@ -107,10 +170,12 @@ export interface Reminder {
   firedAt: number | null;
   snoozedUntil: number | null;
   createdAt: number;
+  attachments: Attachment[];
 }
 
 export interface GoogleStatus {
   configured: boolean;
+  embedded: boolean;
   connected: boolean;
   connecting: boolean;
   email: string | null;
@@ -126,6 +191,17 @@ export interface CalEvent {
   allDay: boolean;
   location: string | null;
   link: string | null;
+  joinUrl: string | null;
+  joinKind: string | null;
+  calendarId: string;
+  color: string | null;
+}
+
+export interface CalendarInfo {
+  id: string;
+  title: string;
+  color: string | null;
+  primary: boolean;
 }
 
 export interface TaskItem {
@@ -139,15 +215,19 @@ export interface TaskItem {
 export interface GoogleData {
   events: CalEvent[];
   tasks: TaskItem[];
+  calendars: CalendarInfo[];
 }
 
-export interface IslandInfo {
+export interface NotchInfo {
   anchor: Anchor;
-  ghost: boolean;
-  docked: boolean;
+  shape: Shape;
+  tucked: boolean;
   visible: boolean;
+  elevated: boolean;
   autostart: boolean;
   firstRun: boolean;
+  shortcutErrors: string[];
+  version: string;
 }
 
 export interface HitRect {
@@ -157,7 +237,10 @@ export interface HitRect {
   h: number;
 }
 
+export type RepeatMode = 'none' | 'track' | 'list';
+
 export interface MediaData {
+  trackKey: string;
   artist: string;
   album: string;
   app: string;
@@ -165,7 +248,51 @@ export interface MediaData {
   positionMs: number;
   durationMs: number;
   positionAt: number;
+  shuffle: boolean | null;
+  repeat: RepeatMode | null;
+  canShuffle: boolean;
+  canRepeat: boolean;
+  canSeek: boolean;
+  volume: number | null;
 }
+
+export interface MediaArt {
+  key: string;
+  url: string | null;
+}
+
+export interface LyricsData {
+  key: string;
+  status: 'off' | 'loading' | 'found' | 'none' | 'error';
+  synced: string | null;
+  plain: string | null;
+  source: string | null;
+  instrumental: boolean;
+}
+
+export type TimerMode = 'timer' | 'pomodoro';
+export type TimerPhase = 'timer' | 'focus' | 'break' | 'long';
+
+export interface TimerView {
+  mode: TimerMode;
+  phase: TimerPhase;
+  active: boolean;
+  running: boolean;
+  endsAt: number | null;
+  remainingMs: number;
+  durationMs: number;
+  round: number;
+  rounds: number;
+}
+
+export interface UpdateInfo {
+  version: string;
+  current: string;
+  notes: string;
+}
+
+/** Updater state shown in Settings → Umum → Pembaruan. */
+export type UpdateStatus = 'idle' | 'checking' | 'latest' | 'available' | 'download' | 'install' | 'error';
 
 export interface Size {
   w: number;

@@ -1,4 +1,4 @@
-// Text measurement for content-sized island states (toast, compact title…).
+// Text measurement for content-sized notch states (toast, compact title…).
 
 export const FONT_BODY_B = '600 13px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
 export const FONT_SMALL = '400 12px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';

@@ -2,8 +2,10 @@
 //
 //   "besok jam 9 rapat tim"          → tomorrow 09:00
 //   "10 menit lagi angkat jemuran"    → in 10 minutes
+//   "30 detik lagi cek oven"          → in 30 seconds
+//   "jam 09:30:15 absen"              → 09:30:15
 //   "tiap hari jam 7 minum obat"      → daily 07:00
-//   "tomorrow 9am standup", "in 15 min stretch", "every monday 9am gym"
+//   "tomorrow 9am standup", "in 15 min stretch", "in 45 sec tea", "every monday 9am gym"
 
 import type { Repeat } from './types';
 
@@ -135,6 +137,7 @@ export function parseQuickAdd(input: string, now: Date = new Date()): ParsedRemi
   let date: { y: number; m: number; d: number } | null = null;
   let hour: number | null = null;
   let minute = 0;
+  let second = 0;
   let period: Period | null = null;
   let hint: Period | null = null; // "nanti malam", "lari pagi"
   let durationMs: number | null = null;
@@ -161,16 +164,21 @@ export function parseQuickAdd(input: string, now: Date = new Date()): ParsedRemi
   // ---- relative duration ------------------------------------------------------
   const unitMs = (u: string): number => {
     if (/^(?:jam|j|hours?|hrs?|h)$/.test(u)) return 3_600_000;
-    if (/^(?:detik|seconds?|secs?|s)$/.test(u)) return 1_000;
+    if (/^(?:detik|dtk|seconds?|secs?|s)$/.test(u)) return 1_000;
+    if (/^(?:hari|days?|d)$/.test(u)) return 86_400_000;
     return 60_000;
   };
   let m =
-    sc.take(/\b(?:dalam|in)\s+(\d+(?:[.,]\d+)?)\s*(menit|mnt|minutes?|mins?|m|jam|j|hours?|hrs?|h|detik|seconds?|secs?|s)\b(?:\s*(?:lagi|from\s+now))?/) ??
-    sc.take(/\b(\d+(?:[.,]\d+)?)\s*(menit|mnt|minutes?|mins?|jam|j|hours?|hrs?|detik|seconds?|secs?)\s*(?:lagi|from\s+now|later)\b/) ??
+    sc.take(/\b(?:dalam|in)\s+(\d+(?:[.,]\d+)?)\s*(menit|mnt|minutes?|mins?|m|jam|j|hours?|hrs?|h|detik|dtk|seconds?|secs?|s|hari|days?|d)\b(?:\s*(?:lagi|from\s+now))?/) ??
+    sc.take(/\b(\d+(?:[.,]\d+)?)\s*(menit|mnt|minutes?|mins?|jam|j|hours?|hrs?|detik|dtk|seconds?|secs?|hari|days?)\s*(?:lagi|from\s+now|later)\b/) ??
     sc.take(/\b(\d+(?:[.,]\d+)?)\s*(menit|mnt|minutes?|mins?)\b/) ??
     sc.take(/\b(\d+)(m|h)\b/);
+  let durationDays: number | null = null;
   if (m) {
-    durationMs = parseFloat(m[1].replace(',', '.')) * unitMs(m[2]);
+    const n = parseFloat(m[1].replace(',', '.'));
+    const unit = unitMs(m[2]);
+    if (unit === 86_400_000 && Number.isInteger(n)) durationDays = n;
+    durationMs = n * unit;
   } else if ((m = sc.take(/\b(?:setengah\s+jam|half\s+an?\s+hour)\b(?:\s*(?:lagi|from\s+now))?/))) {
     durationMs = 30 * 60_000;
   } else if ((m = sc.take(/\b(?:sejam|an\s+hour|satu\s+jam)\s*(?:lagi|from\s+now)\b|\bin\s+an\s+hour\b/))) {
@@ -227,22 +235,20 @@ export function parseQuickAdd(input: string, now: Date = new Date()): ParsedRemi
   }
 
   // ---- time -------------------------------------------------------------------
-  let tm =
-    sc.take(new RegExp(`\\b(?:jam|pukul|pkl\\.?|at|@)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(${PERIOD_RE})?(?=\\s|$|[,.!?])`)) ??
-    sc.take(new RegExp(`\\b(\\d{1,2})[:.](\\d{2})\\s*(${PERIOD_RE})?(?=\\s|$|[,.!?])`)) ??
-    sc.take(new RegExp(`\\b(\\d{1,2})\\s*(${PERIOD_RE})(?=\\s|$|[,.!?])`));
+  const tm =
+    sc.take(new RegExp(`\\b(?:jam|pukul|pkl\\.?|at|@)\\s*(?<h>\\d{1,2})(?:[:.](?<m>\\d{2})(?:[:.](?<s>\\d{2}))?)?\\s*(?<p>${PERIOD_RE})?(?=\\s|$|[,.!?])`)) ??
+    sc.take(new RegExp(`\\b(?<h>\\d{1,2})[:.](?<m>\\d{2})(?:[:.](?<s>\\d{2}))?\\s*(?<p>${PERIOD_RE})?(?=\\s|$|[,.!?])`)) ??
+    sc.take(new RegExp(`\\b(?<h>\\d{1,2})\\s*(?<p>${PERIOD_RE})(?=\\s|$|[,.!?])`));
   if (tm) {
-    hour = Number(tm[1]);
-    if (tm.length === 3) {
-      // "<h> <period>" form: groups are (hour, period)
-      period = normPeriod(tm[2]);
-    } else {
-      minute = tm[2] ? Number(tm[2]) : 0;
-      period = normPeriod(tm[3]);
-    }
-    if (hour > 23 || minute > 59) {
+    const g = tm.groups ?? {};
+    hour = Number(g.h);
+    minute = g.m ? Number(g.m) : 0;
+    second = g.s ? Number(g.s) : 0;
+    period = normPeriod(g.p);
+    if (hour > 23 || minute > 59 || second > 59) {
       hour = null;
       minute = 0;
+      second = 0;
     }
   } else if (sc.take(/\b(?:tengah\s+malam|midnight)\b/)) {
     hour = 0;
@@ -253,6 +259,12 @@ export function parseQuickAdd(input: string, now: Date = new Date()): ParsedRemi
   if (hour !== null && !period) {
     const h = new RegExp(`\\b(pagi|siang|sore|malam)\\b`).exec(sc.lower);
     if (h) hint = h[1] as Period;
+  }
+
+  // "3 hari lagi jam 8" → that day at 08:00 (a whole-day duration plus a clock time).
+  if (durationDays !== null && hour !== null && dayOffset === null && date === null && weekday === null) {
+    dayOffset = durationDays;
+    durationMs = null;
   }
 
   // ---- compute -----------------------------------------------------------------
@@ -290,22 +302,23 @@ export function parseQuickAdd(input: string, now: Date = new Date()): ParsedRemi
     };
   }
   const min = hour !== null ? minute : 0;
+  const sec = hour !== null ? second : 0;
 
   let due: Date;
   if (date) {
-    due = new Date(date.y, date.m, date.d, h24, min, 0, 0);
+    due = new Date(date.y, date.m, date.d, h24, min, sec, 0);
   } else if (weekday !== null && dayOffset === null) {
-    due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h24, min, 0, 0);
+    due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h24, min, sec, 0);
     let add = (weekday - now.getDay() + 7) % 7;
     if (add === 0 && due.getTime() <= nowMs) add = 7;
     due.setDate(due.getDate() + add);
   } else if (dayOffset !== null) {
-    due = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h24, min, 0, 0);
+    due = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h24, min, sec, 0);
     if (dayOffset === 0 && hour === null && defaultHour === null) {
       due = new Date(roundUp5(nowMs + 3_600_000)); // "hari ini …" without a time
     }
   } else {
-    due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h24, min, 0, 0);
+    due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h24, min, sec, 0);
     // "tiap minggu …" keeps today's weekday as its anchor (next week if today's time passed).
     if (due.getTime() <= nowMs && repeat !== 'weekly') due.setDate(due.getDate() + 1);
   }
@@ -339,7 +352,7 @@ export function reminderToText(
 ): string {
   if (r.repeat === 'none' && r.dueAt <= now) return r.title;
   const d = new Date(r.dueAt);
-  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}${d.getSeconds() ? `:${p2(d.getSeconds())}` : ''}`;
   const id = lang === 'id';
   switch (r.repeat) {
     case 'daily':

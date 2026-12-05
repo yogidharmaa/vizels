@@ -60,10 +60,14 @@
     color: var(--blue-rim);
     box-shadow: inset 0 0 0 1px #155e75;
   }
-  .cbtn.danger:hover {
+  .cbtn.danger {
     background: #2a1416;
-    color: var(--red-soft);
+    color: #f87171;
     box-shadow: inset 0 0 0 1px #7f1d1d;
+  }
+  .cbtn.danger:hover {
+    background: #3b1719;
+    color: #fca5a5;
   }
   .cbtn:disabled {
     opacity: 0.4;

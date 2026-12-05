@@ -1,20 +1,27 @@
-//! Island — a Dynamic-Island-style desktop shell for Windows (Tauri 2).
+//! Vizels (Visor + Bezels) — a multi-purpose notch on the top edge of the
+//! Windows screen (Tauri 2): reminders with attachments, Google agenda,
+//! music + lyrics, a focus timer and internet speed.
 //!
-//! Architecture (see README): providers (speed, reminders, Google Calendar /
-//! Tasks, media) publish `Activity` items to the event bus; the Svelte UI's
-//! Activity Manager decides what the single black island shows.
+//! Architecture (see README): providers (reminders, Google Calendar / Tasks,
+//! media, timer, speed) publish `Activity` items to the event bus; the Svelte
+//! UI's Activity Manager decides what the notch shows.
 
 mod activity;
+mod attachments;
+mod audio;
 mod commands;
 mod db;
 mod google;
-mod island;
+mod lyrics;
 mod media;
+mod notch;
 mod reminders;
 mod settings;
 mod speed;
 mod state;
+mod timer;
 mod tray;
+mod updater;
 mod util;
 mod win;
 
@@ -26,7 +33,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::AppState;
 
-/// Saves everything and exits (tray "Quit", island quit button).
+/// Saves everything and exits (tray "Quit", Settings → Quit).
 pub(crate) fn quit(app: &AppHandle) {
     speed::flush(app);
     app.state::<AppState>().save_persisted();
@@ -43,7 +50,7 @@ struct NoticePayload {
 /// One-time import of NetSpeed Monitor V.2/V.3 history (`netspeed_stats.json`).
 fn auto_import_v3(app: AppHandle) {
     let _ = std::thread::Builder::new()
-        .name("island-v3-import".into())
+        .name("vizels-v3-import".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
             let st = app.state::<AppState>();
@@ -83,13 +90,13 @@ fn auto_import_v3(app: AppHandle) {
                         *cur = s.clone();
                     }
                     let _ = app.emit("settings:changed", &s);
-                    island::reposition(&app);
+                    notch::reposition(&app);
                 }
             }
             match speed::import_v3(&app, &path) {
                 Ok(count) => {
                     let _ = app.emit(
-                        "island:notice",
+                        "notch:notice",
                         NoticePayload {
                             key: "importedV3".into(),
                             count,
@@ -104,7 +111,7 @@ fn auto_import_v3(app: AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            island::show(app);
+            notch::show(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -113,30 +120,34 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
             let state = AppState::init(&handle)?;
             app.manage(state);
+            app.manage(updater::Pending::default());
 
-            island::register_shortcuts(&handle);
+            notch::init_shortcuts(&handle);
             tray::create(&handle)?;
-            island::setup(&handle)?;
-            island::spawn_pointer_poller(handle.clone());
+            notch::setup(&handle)?;
+            notch::spawn_pointer_poller(handle.clone());
 
             speed::spawn(handle.clone());
             reminders::spawn(handle.clone());
+            timer::spawn(handle.clone());
             google::spawn(handle.clone());
             media::spawn(handle.clone());
+            updater::spawn(handle.clone());
             auto_import_v3(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::island_set_hit_rects,
-            commands::island_start_drag,
-            commands::island_info,
-            commands::island_set_ghost,
-            commands::island_focus,
-            commands::island_hide,
+            commands::notch_set_hit_rects,
+            commands::notch_start_drag,
+            commands::notch_info,
+            commands::shortcuts_pause,
+            commands::notch_focus,
+            commands::notch_hide,
             commands::app_quit,
             commands::open_url,
             commands::settings_get,
@@ -154,15 +165,33 @@ pub fn run() {
             commands::reminder_delete,
             commands::reminder_complete,
             commands::reminder_snooze,
+            commands::attachment_inspect,
+            commands::attachment_pick,
+            commands::attachment_open,
+            commands::attachment_open_target,
+            commands::location_get,
+            commands::update_check,
+            commands::update_install,
+            commands::attachment_reveal,
+            commands::attachment_relink,
+            commands::attachment_remove,
             commands::google_status,
             commands::google_data,
             commands::google_connect,
             commands::google_disconnect,
             commands::google_sync_now,
             commands::media_control,
+            commands::media_art,
+            commands::lyrics_get,
+            commands::timer_get,
+            commands::timer_start,
+            commands::timer_toggle,
+            commands::timer_reset,
+            commands::timer_add,
+            commands::timer_skip,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Island")
+        .expect("error while building Vizels")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 speed::flush(app);

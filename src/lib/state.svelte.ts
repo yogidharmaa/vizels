@@ -1,45 +1,86 @@
 // Central reactive store. Mirrors the Rust backend (events + snapshots) and
-// runs the island's view state machine, ported from V.3:
-//   compact ⇄ expanded (hover = peek, click = pin) → full / settings,
-//   transient toast / alert with return view, confirm, quick-add, splash, exit.
-import { api, on } from './ipc';
+// runs the notch's view state machine:
+//   compact ⇄ expanded (dot-scroll pages; hover = peek, click = pin) → full / settings,
+//   reminder form (+ drag & drop onto the notch), transient toast / alert with
+//   return view, confirm, welcome, splash, exit.
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { api, on, type MediaAction } from './ipc';
 import type {
   Activity,
   Anchor,
+  Attachment,
+  AttachmentDraft,
   GoogleData,
   GoogleStatus,
-  IslandInfo,
   Lang,
-  ModuleId,
+  LyricsData,
+  MediaArt,
+  MediaData,
+  NotchInfo,
+  PageId,
   Reminder,
+  Repeat,
   ReportMode,
   Settings,
+  Shape,
   Size,
   SpeedTick,
+  TimerMode,
+  TimerView,
+  UpdateInfo,
+  UpdateStatus,
   UsageReport,
   ViewName,
 } from './types';
 import {
   fmtCountdown,
   fmtDue,
+  fmtDateTiny,
+  fmtWhen,
   googleErrorText,
   translate,
   type I18nKey,
   type Params,
 } from './i18n';
-import { alertDurationMs, alive, byPriority, moduleOf, pickBubble, pickPrimary, popupKeyOf } from './activity';
-import { COMPACT_MAX, COMPACT_MIN, VIEW_SIZES, fitWidth } from './sizes';
+import { Peeker, alertDurationMs, alive, byPriority, isCountdown, pageOf, pickPrimary, popupKeyOf } from './activity';
+import {
+  COMPACT_H,
+  COMPACT_H_SLIM,
+  COMPACT_MAX,
+  COMPACT_MIN,
+  MEASURED,
+  TUCKED,
+  VIEW_SIZES,
+  fitWidth,
+  maxHeight,
+} from './sizes';
 import { FONT_BODY_B, FONT_COMPACT, FONT_MONO, FONT_SMALL, textWidth } from './measure';
-import { fmtSpeed } from './format';
-import { reminderToText, type ParsedReminder } from './quickadd';
+import { clamp, fmtClock, fmtSpeed, fmtTimer, fmtTotal, speedParts } from './format';
+import { parseQuickAdd } from './quickadd';
 import { renderReportPng } from './report-png';
+import { lineAt, parseLrc, type LrcLine } from './lyrics';
+import { isExecutable, sameTarget } from './attach';
+import { fetchWeather, forgetAutoPlace, geocode, locateAuto, type WeatherNow } from './weather';
 
 export const DEFAULT_SETTINGS: Settings = {
   language: 'id',
-  hoverExpand: true,
-  dockTop: true,
   splashEnabled: true,
   launchAtLogin: false,
+  onboarded: false,
+  shortcutQuick: 'Ctrl+Alt+R',
+  position: 'top',
+  slim: false,
+  hoverExpand: true,
+  tuck: true,
+  edgeGlow: true,
+  updateAuto: true,
+  weatherEnabled: true,
+  weatherAuto: true,
+  weatherCity: '',
+  faceLeft: 'clockDate',
+  faceRight: 'next',
+  pages: ['home', 'reminders', 'calendar', 'media', 'timer', 'speed'],
+  reduceMotion: false,
   alertPulse: true,
   alertPopup: true,
   downWarnVal: 5,
@@ -48,12 +89,27 @@ export const DEFAULT_SETTINGS: Settings = {
   upWarnUnit: 'MB/s',
   reminderWindowsNotify: true,
   snoozeMinutes: 10,
+  pomodoroFocus: 25,
+  pomodoroBreak: 5,
+  pomodoroLongBreak: 15,
+  pomodoroRounds: 4,
   googleClientId: '',
   googleClientSecret: '',
   calendarEnabled: true,
   tasksEnabled: true,
   calendarLeadMinutes: 10,
+  calendarIds: [],
+  followGoogleReminders: true,
+  showPastEvents: false,
+  joinButton: true,
+  joinLeadMinutes: 5,
   mediaEnabled: true,
+  lyricsEnabled: false,
+  lyricsConsent: false,
+  lyricsSource: 'both',
+  lyricsInNotch: true,
+  lyricsFolder: '',
+  lyricsOffsetMs: 0,
 };
 
 const EMPTY_TICK: SpeedTick = {
@@ -67,11 +123,62 @@ const EMPTY_TICK: SpeedTick = {
   upHigh: false,
 };
 
+const EMPTY_TIMER: TimerView = {
+  mode: 'timer',
+  phase: 'timer',
+  active: false,
+  running: false,
+  endsAt: null,
+  remainingMs: 0,
+  durationMs: 0,
+  round: 0,
+  rounds: 4,
+};
+
 const HIST = 40;
 const SPLASH_MS = 2600;
-const BASE_VIEWS: ViewName[] = ['compact', 'expanded', 'full', 'settings'];
+/** Views a transient (toast / alert / confirm) returns to. */
+const RETURNABLE: ViewName[] = ['compact', 'expanded', 'full', 'settings', 'form'];
 /** Popups wait while the user is typing, deciding or the app is starting / quitting. */
-const HOLD_POPUPS: ViewName[] = ['splash', 'quickadd', 'confirm', 'exit'];
+const HOLD_POPUPS: ViewName[] = ['splash', 'welcome', 'form', 'drop', 'confirm', 'exit'];
+/** One line in the notification history on Home. */
+export interface NoticeItem {
+  id: string;
+  /** Popup key: the same alert is logged once. */
+  key: string;
+  source: Activity['source'];
+  title: string;
+  at: number;
+  /** Meeting / event link (calendar), opened on click. */
+  link: string | null;
+  page: PageId;
+}
+
+const NOTICE_MAX = 30;
+const NOTICE_STORE = 'vizels.notices';
+
+function loadNotices(): NoticeItem[] {
+  try {
+    const raw = localStorage.getItem(NOTICE_STORE);
+    const list = raw ? (JSON.parse(raw) as NoticeItem[]) : [];
+    return Array.isArray(list) ? list.slice(0, NOTICE_MAX) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveNotices(list: NoticeItem[]) {
+  try {
+    localStorage.setItem(NOTICE_STORE, JSON.stringify(list));
+  } catch {
+    /* storage unavailable: history lives for this session only */
+  }
+}
+
+const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+
+/** Delay before an open notch folds away once the cursor has left it. */
+const LEAVE_MS = 450;
 
 export type ToastKind = 'success' | 'info' | 'warning';
 
@@ -79,6 +186,8 @@ export interface ToastData {
   title: string;
   sub: string;
   kind: ToastKind;
+  /** Hovering the toast opens this page (J2). */
+  page: PageId | null;
 }
 
 export interface ConfirmData {
@@ -87,6 +196,8 @@ export interface ConfirmData {
   primary: string;
   secondary: string;
   danger: boolean;
+  /** `keys`: shows Esc / Enter keycaps on the buttons (discard a reminder). */
+  keys?: boolean;
   onPrimary?: () => void;
   onSecondary?: () => void;
 }
@@ -96,6 +207,45 @@ export interface SpeedAlertText {
   title: string;
   sub: string;
   value: string;
+}
+
+/** An attachment in the reminder form. */
+export interface FormFile extends AttachmentDraft {
+  key: string;
+  missing?: boolean;
+}
+
+export type FormPop = 'date' | 'time' | 'repeat' | 'link';
+
+export interface ReminderForm {
+  editingId: number | null;
+  /** Description; may contain "besok 09:30" (parsed while no chip was touched). */
+  text: string;
+  dueAt: number;
+  repeat: Repeat;
+  /** Date / time / repeat were set by hand: the text no longer drives them. */
+  manual: boolean;
+  files: FormFile[];
+  invalid: boolean;
+  shake: number;
+  pop: FormPop | null;
+  /** Shown under the attachments (duplicate, too many…). */
+  note: string;
+}
+
+/** What the resting notch shows. */
+export type CompactKind = 'idle' | 'due' | 'countdown' | 'timer' | 'media' | 'tucked';
+
+/** One entry of "what's next" (home page, resting notch). */
+export interface NextItem {
+  key: string;
+  kind: 'reminder' | 'event';
+  title: string;
+  at: number;
+  end: number | null;
+  files: number;
+  joinUrl: string | null;
+  color: string | null;
 }
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -128,22 +278,51 @@ function cleanSettings(s: Settings): Settings {
     calendarLeadMinutes: num(s.calendarLeadMinutes, DEFAULT_SETTINGS.calendarLeadMinutes),
     googleClientId: (s.googleClientId ?? '').trim(),
     googleClientSecret: (s.googleClientSecret ?? '').trim(),
+    lyricsFolder: (s.lyricsFolder ?? '').trim(),
   };
 }
+
+let fileSeq = 0;
+const fileKey = () => `f${++fileSeq}`;
+
+function emptyForm(now: number): ReminderForm {
+  return {
+    editingId: null,
+    text: '',
+    dueAt: Math.ceil((now + 3_600_000) / 300_000) * 300_000,
+    repeat: 'none',
+    manual: false,
+    files: [],
+    invalid: false,
+    shake: 0,
+    pop: null,
+    note: '',
+  };
+}
+
+type DragDrop =
+  | { type: 'enter'; paths: string[] }
+  | { type: 'over' }
+  | { type: 'drop'; paths: string[] }
+  | { type: 'leave' };
 
 class Store {
   // ------------------------------------------------------ backend mirrors
   settings = $state.raw<Settings>(DEFAULT_SETTINGS);
-  info = $state.raw<IslandInfo>({
+  info = $state.raw<NotchInfo>({
     anchor: 'top',
-    ghost: false,
-    docked: true,
+    shape: 'notch',
+    tucked: false,
+    elevated: false,
     visible: true,
     autostart: false,
     firstRun: false,
+    shortcutErrors: [],
+    version: '',
   });
   anchor = $state<Anchor>('top');
-  ghost = $state(false);
+  shape = $state<Shape>('notch');
+  tucked = $state(false);
   tick = $state.raw<SpeedTick>(EMPTY_TICK);
   downHist = $state.raw<number[]>(new Array(HIST).fill(0));
   upHist = $state.raw<number[]>(new Array(HIST).fill(0));
@@ -151,42 +330,80 @@ class Store {
   reminders = $state.raw<Reminder[]>([]);
   google = $state.raw<GoogleStatus>({
     configured: false,
+    embedded: false,
     connected: false,
     connecting: false,
     email: null,
     lastSync: null,
     error: null,
   });
-  gdata = $state.raw<GoogleData>({ events: [], tasks: [] });
+  gdata = $state.raw<GoogleData>({ events: [], tasks: [], calendars: [] });
   report = $state.raw<UsageReport | null>(null);
+  timer = $state.raw<TimerView>(EMPTY_TIMER);
+  art = $state.raw<MediaArt>({ key: '', url: null });
+  lyrics = $state.raw<LyricsData>({ key: '', status: 'off', synced: null, plain: null, source: null, instrumental: false });
   now = $state(Date.now());
+  /** Fine clock (≈5 Hz) while synced lyrics are on screen. */
+  fine = $state(Date.now());
 
   // ------------------------------------------------------ ui state
   view = $state<ViewName>('compact');
   peek = $state(false);
-  module = $state<ModuleId>('speed');
+  page = $state<PageId>('home');
+  /** Slide direction of the last page change (1 = forward). */
+  pageDir = $state(1);
   pointerInside = $state(false);
   reportMode = $state<ReportMode>('daily');
-  toastData = $state.raw<ToastData>({ title: '', sub: '', kind: 'success' });
+  toastData = $state.raw<ToastData>({ title: '', sub: '', kind: 'success', page: null });
   toastSeq = $state(0);
   confirmData = $state.raw<ConfirmData | null>(null);
   alertId = $state<string | null>(null);
   /** Last shown popup (kept after removal so the closing animation has content). */
   alertAct = $state.raw<Activity | null>(null);
   alertSeq = $state(0);
-  form = $state<Settings>({ ...DEFAULT_SETTINGS });
+  /** Settings being edited (copy of `settings`). */
+  sform = $state<Settings>({ ...DEFAULT_SETTINGS, pages: [...DEFAULT_SETTINGS.pages] });
+  settingsTab = $state<'general' | 'look' | 'reminders' | 'calendar' | 'media' | 'speed'>('general');
   saveState = $state<'idle' | 'saving' | 'saved'>('idle');
-  editing = $state.raw<Reminder | null>(null);
-  qaText = $state('');
+  /** Reminder form. */
+  rf = $state<ReminderForm>(emptyForm(Date.now()));
+  /** Files are being dragged over the window. */
+  dropping = $state(false);
   bounceSeq = $state(0);
   syncing = $state(false);
   ready = $state(false);
+  /** Natural content height per measured view. */
+  measured = $state<Record<string, number>>({});
+  /** Lyrics consent card is showing on the media page. */
+  lyricsAsk = $state(false);
+  /** Cursor resting on the closed notch over browser tabs: see-through. */
+  xray = $state(false);
+  /** Weather on Home (null = off, not loaded yet or failed). */
+  weather = $state.raw<WeatherNow | null>(null);
+  weatherError = $state(false);
+  /** In-app update (Settings → Umum → Pembaruan, and the `update` pop-up). */
+  update = $state<{ status: UpdateStatus; info: UpdateInfo | null; percent: number; error: string }>({
+    status: 'idle',
+    info: null,
+    percent: -1,
+    error: '',
+  });
+  /** Notification history on Home (newest first, kept on this PC). */
+  notices = $state.raw<NoticeItem[]>(loadNotices());
+  /** Drop zone size: at least the view it replaces. */
+  dropSize = $state.raw<Size>(VIEW_SIZES.drop);
+  /** Timer page: which tab is shown and the chosen minutes (kept while paging). */
+  timerTab = $state<TimerMode>('timer');
+  timerMinutes = $state(25);
+  /** Play / pause shown right away, before the app confirms it. */
+  private playOverride = $state.raw<{ playing: boolean; until: number; key: string } | null>(null);
 
   // ------------------------------------------------------ internals
   private booted = false;
   private exiting = false;
   private returnView: ViewName = 'compact';
-  private qaReturn: ViewName = 'compact';
+  private formReturn: ViewName = 'compact';
+  private dropReturn: ViewName = 'compact';
   private seen = new Set<string>();
   private queue: string[] = [];
   private transientTok = 0;
@@ -195,30 +412,140 @@ class Store {
   private leaveTimer: ReturnType<typeof setTimeout> | undefined;
   private blurTimer: ReturnType<typeof setTimeout> | undefined;
   private hoverSuppressed = false;
+  private holds = 0;
   private dialogOpen = false;
+  private peeker = new Peeker();
+  private fineUsers = 0;
+  private fineTimer: ReturnType<typeof setInterval> | undefined;
+  private volumeTimer: ReturnType<typeof setTimeout> | undefined;
+  private volumeSentAt = 0;
 
   // ------------------------------------------------------ derived
   lang = $derived<Lang>(this.settings.language === 'en' ? 'en' : 'id');
-  list = $derived(Object.values(this.activities));
-  primary = $derived(pickPrimary(this.list, this.now));
-  bubble = $derived(this.settings.mediaEnabled ? pickBubble(this.list, this.now, this.primary) : null);
-  media = $derived(this.settings.mediaEnabled ? (this.activities['media'] ?? null) : null);
-  modules = $derived.by((): ModuleId[] => {
-    const m: ModuleId[] = ['speed', 'reminders'];
-    if (this.settings.calendarEnabled || this.settings.tasksEnabled) m.push('calendar');
-    if (this.settings.mediaEnabled) m.push('media');
-    return m;
+
+  /** The running timer takes part in the notch like any activity. */
+  timerAct = $derived.by((): Activity | null => {
+    const t = this.timer;
+    if (!t.running || !t.endsAt) return null;
+    return {
+      id: 'timer',
+      source: 'timer',
+      kind: t.phase,
+      title: '',
+      subtitle: null,
+      startsAt: t.endsAt,
+      endsAt: t.endsAt,
+      priority: 55,
+      slot: 'primary',
+      popup: false,
+      popupKey: '',
+      expiresAt: null,
+      artwork: null,
+      actions: [],
+      data: { mode: t.mode, phase: t.phase, durationMs: t.durationMs },
+      updatedAt: 0,
+    };
   });
-  activeModule = $derived<ModuleId>(this.modules.includes(this.module) ? this.module : 'speed');
-  dirty = $derived(JSON.stringify(this.form) !== JSON.stringify(this.settings));
+  list = $derived.by(() => {
+    const all = Object.values(this.activities);
+    return this.timerAct ? [...all, this.timerAct] : all;
+  });
+  primary = $derived(
+    pickPrimary(
+      this.list.filter((a) => a.source !== 'media' || this.settings.mediaEnabled),
+      this.now,
+      (a) => this.peeker.peeking(a, this.now),
+    ),
+  );
+  media = $derived(this.settings.mediaEnabled ? (this.activities['media'] ?? null) : null);
+  mediaData = $derived.by((): MediaData | null => {
+    const d = (this.media?.data ?? null) as MediaData | null;
+    const o = this.playOverride;
+    if (!d || !o || o.key !== d.trackKey || this.now > o.until || o.playing === d.playing) return d;
+    const at = Date.now();
+    return { ...d, playing: o.playing, positionMs: this.mediaPosRaw(d, at), positionAt: at };
+  });
+  mediaArtUrl = $derived(this.art.key && this.art.key === this.mediaData?.trackKey ? this.art.url : null);
+
+  compactKind = $derived.by((): CompactKind => {
+    const p = this.primary;
+    const kind: CompactKind = !p
+      ? 'idle'
+      : p.source === 'reminder' && p.kind === 'due'
+        ? 'due'
+        : isCountdown(p)
+          ? 'countdown'
+          : p.source === 'timer'
+            ? 'timer'
+            : p.source === 'media'
+              ? 'media'
+              : 'idle';
+    if (this.tucked && kind !== 'due' && kind !== 'countdown') return 'tucked';
+    return kind;
+  });
+  /** The resting notch shows a button (Join) and must take clicks right away. */
+  compactAction = $derived(this.compactKind === 'countdown' && !!this.primary?.actions.includes('join'));
+
+  pages = $derived.by((): PageId[] =>
+    this.settings.pages.filter((p) => {
+      if (p === 'calendar') return this.settings.calendarEnabled || this.settings.tasksEnabled;
+      if (p === 'media') return this.settings.mediaEnabled;
+      return true;
+    }),
+  );
+  activePage = $derived<PageId>(this.pages.includes(this.page) ? this.page : (this.pages[0] ?? 'home'));
+  dirty = $derived(JSON.stringify(this.sform) !== JSON.stringify(this.settings));
   pulsing = $derived(this.settings.alertPulse && (this.tick.downHigh || this.tick.upHigh));
   /** Key for the content cross-fade: a new toast / alert replaces the old one smoothly. */
   contentKey = $derived(
-    this.view === 'alert'
-      ? `alert:${this.alertSeq}`
-      : this.view === 'toast'
-        ? `toast:${this.toastSeq}`
-        : this.view,
+    this.view === 'alert' ? `alert:${this.alertSeq}` : this.view === 'toast' ? `toast:${this.toastSeq}` : this.view,
+  );
+  /** Click-through until the cursor rests on it (resting notch, toast). */
+  passive = $derived((this.view === 'compact' && !this.compactAction) || this.view === 'toast');
+
+  /** Reminders ringing right now (several can be due at the same time). */
+  dueList = $derived(
+    this.list.filter((a) => a.source === 'reminder' && a.kind === 'due' && alive(a, this.now)).sort(byPriority),
+  );
+
+  /** Reminders + timed events coming up (home page, resting notch). */
+  nextItems = $derived.by((): NextItem[] => {
+    const now = this.now;
+    const out: NextItem[] = [];
+    for (const r of this.reminders) {
+      const at = r.snoozedUntil ?? r.dueAt;
+      if (at < now - 60_000) continue;
+      out.push({
+        key: `r${r.id}`,
+        kind: 'reminder',
+        title: r.title,
+        at,
+        end: null,
+        files: r.attachments.length,
+        joinUrl: null,
+        color: null,
+      });
+    }
+    if (this.settings.calendarEnabled) {
+      for (const e of this.gdata.events) {
+        if (e.allDay || e.end <= now) continue;
+        out.push({
+          key: `e${e.id}`,
+          kind: 'event',
+          title: e.title,
+          at: e.start,
+          end: e.end,
+          files: 0,
+          joinUrl: this.settings.joinButton ? e.joinUrl : null,
+          color: e.color,
+        });
+      }
+    }
+    return out.sort((a, b) => a.at - b.at).slice(0, 6);
+  });
+
+  lyricLines = $derived.by((): LrcLine[] =>
+    this.lyrics.status === 'found' && this.lyrics.key === this.mediaData?.trackKey ? parseLrc(this.lyrics.synced) : [],
   );
   size = $derived.by((): Size => this.computeSize());
 
@@ -231,23 +558,27 @@ class Store {
     this.booted = true;
     await this.listen();
 
-    const [settings, info, snap, acts, rems, gs, gd] = await Promise.allSettled([
+    const [settings, info, snap, acts, rems, gs, gd, timer, art, lyrics] = await Promise.allSettled([
       api.settingsGet(),
-      api.islandInfo(),
+      api.notchInfo(),
       api.speedSnapshot(),
       api.activitiesGet(),
       api.remindersList(),
       api.googleStatus(),
       api.googleData(),
+      api.timerGet(),
+      api.mediaArt(),
+      api.lyricsGet(),
     ]);
     if (settings.status === 'fulfilled') {
       this.settings = settings.value;
-      this.form = { ...settings.value };
+      this.sform = structuredClone(settings.value);
     }
     if (info.status === 'fulfilled') {
       this.info = info.value;
       this.anchor = info.value.anchor;
-      this.ghost = info.value.ghost;
+      this.shape = info.value.shape;
+      this.tucked = info.value.tucked;
     }
     if (snap.status === 'fulfilled') {
       this.tick = snap.value.tick;
@@ -257,6 +588,9 @@ class Store {
     if (rems.status === 'fulfilled') this.reminders = rems.value;
     if (gs.status === 'fulfilled') this.google = gs.value;
     if (gd.status === 'fulfilled') this.gdata = gd.value;
+    if (timer.status === 'fulfilled') this.timer = timer.value;
+    if (art.status === 'fulfilled') this.art = art.value;
+    if (lyrics.status === 'fulfilled') this.lyrics = lyrics.value;
     if (acts.status === 'fulfilled') for (const a of acts.value) this.onUpsert(a);
 
     this.startClock();
@@ -270,10 +604,19 @@ class Store {
 
   private finishBoot() {
     this.ready = true;
-    if (this.view === 'splash') this.setView('compact');
-    if (this.info.firstRun) {
-      setTimeout(() => this.toast(this.t('toast.welcome'), this.t('toast.welcomeSub'), 'info', 4500), 500);
+    void this.refreshWeather();
+    setInterval(() => void this.refreshWeather(), 30 * 60_000);
+    if (this.info.elevated) {
+      // Windows blocks drag & drop from Explorer into an Administrator window.
+      setTimeout(() => this.toast(this.t('toast.elevated'), this.t('toast.elevatedSub'), 'warning', 9000), 2500);
     }
+    if (!this.settings.onboarded) {
+      this.view = 'welcome';
+      api.notchFocus().catch(() => {});
+      return;
+    }
+    if (this.view === 'splash') this.setView('compact');
+    this.warnShortcuts(this.info.shortcutErrors);
     this.pumpPopups();
   }
 
@@ -294,13 +637,33 @@ class Store {
       on<null>('reminders:changed', () => void this.refreshReminders()),
       on<GoogleStatus>('google:status', (s) => (this.google = s)),
       on<GoogleData>('google:data', (d) => (this.gdata = d)),
-      on<{ inside: boolean }>('island:pointer', (p) => this.onPointer(p.inside)),
-      on<{ anchor: Anchor }>('island:anchor', (p) => (this.anchor = p.anchor)),
-      on<{ on: boolean }>('island:ghost', (p) => this.onGhost(p.on)),
-      on<{ on: boolean }>('island:visible', (p) => this.onVisible(p.on)),
-      on<{ cmd: string }>('island:command', (p) => this.onCommand(p.cmd)),
-      on<{ key: string; count: number }>('island:notice', (p) => this.onNotice(p)),
+      on<TimerView>('timer:state', (t) => (this.timer = t)),
+      on<MediaArt>('media:art', (a) => (this.art = a)),
+      on<LyricsData>('lyrics:data', (l) => (this.lyrics = l)),
+      on<{ inside: boolean }>('notch:pointer', (p) => this.onPointer(p.inside)),
+      on<{ anchor: Anchor; shape: Shape }>('notch:anchor', (p) => {
+        this.anchor = p.anchor;
+        this.shape = p.shape;
+      }),
+      on<{ on: boolean }>('notch:tuck', (p) => (this.tucked = p.on)),
+      on<{ on: boolean }>('notch:visible', (p) => this.onVisible(p.on)),
+      on<{ cmd: string }>('notch:command', (p) => this.onCommand(p.cmd)),
+      on<{ key: string; count: number }>('notch:notice', (p) => this.onNotice(p)),
+      on<{ on: boolean }>('notch:xray', (p) => (this.xray = p.on)),
+      on<{ phase: 'download' | 'install' | 'error'; percent: number; error: string | null }>('update:progress', (p) =>
+        this.onUpdateProgress(p),
+      ),
+      on<{ failed: string[] }>('notch:shortcuts', (p) => {
+        this.info = { ...this.info, shortcutErrors: p.failed };
+        // Settings shows the problem under the shortcut row instead of a toast.
+        if (this.ready && this.view !== 'settings') this.warnShortcuts(p.failed);
+      }),
     ]);
+    try {
+      await getCurrentWebview().onDragDropEvent((e) => this.onDragDrop(e.payload as DragDrop));
+    } catch (e) {
+      console.warn('drag-drop', e);
+    }
   }
 
   // ====================================================== backend events
@@ -313,6 +676,15 @@ class Store {
 
   private onUpsert(a: Activity) {
     this.activities = { ...this.activities, [a.id]: a };
+    if (a.source === 'update' && this.update.status !== 'download' && this.update.status !== 'install') {
+      const d = (a.data ?? {}) as Partial<UpdateInfo>;
+      this.update = {
+        status: 'available',
+        info: { version: String(d.version ?? a.title), current: String(d.current ?? ''), notes: String(d.notes ?? '') },
+        percent: -1,
+        error: '',
+      };
+    }
     if (this.alertAct?.id === a.id) this.alertAct = a;
     if (a.popup) this.consider(a);
   }
@@ -328,8 +700,13 @@ class Store {
 
   private onSettings(s: Settings) {
     const clean = !this.dirty;
+    const old = this.settings;
+    const wxChanged =
+      s.weatherCity !== old.weatherCity || s.weatherEnabled !== old.weatherEnabled || s.weatherAuto !== old.weatherAuto;
+    if (s.weatherAuto && !old.weatherAuto) forgetAutoPlace();
     this.settings = s;
-    if (clean) this.form = { ...s };
+    if (wxChanged && this.ready) void this.refreshWeather();
+    if (clean) this.sform = structuredClone(s);
   }
 
   private onPointer(inside: boolean) {
@@ -337,51 +714,82 @@ class Store {
     clearTimeout(this.hoverTimer);
     clearTimeout(this.leaveTimer);
     if (!inside) this.hoverSuppressed = false;
-    if (!this.settings.hoverExpand || this.ghost || !this.ready) return;
-    if (inside && this.view === 'compact' && !this.hoverSuppressed) {
-      this.hoverTimer = setTimeout(() => {
-        if (this.pointerInside && this.view === 'compact') this.openExpanded(undefined, true);
-      }, 280);
-    } else if (!inside && this.view === 'expanded' && this.peek) {
-      this.leaveTimer = setTimeout(() => {
-        if (!this.pointerInside && this.view === 'expanded' && this.peek) this.setView('compact');
-      }, 450);
+    if (!this.ready) return;
+    if (inside) {
+      if (this.view === 'toast' && this.toastData.page) {
+        // J2: resting on a toast opens its page straight away.
+        this.transientTok++;
+        clearTimeout(this.transientTimer);
+        this.openExpanded(this.toastData.page, true);
+        return;
+      }
+      if (this.view === 'compact' && this.settings.hoverExpand && !this.hoverSuppressed) {
+        // Rust already waited for a short rest. A Join button in the notch
+        // gets a moment so it can be clicked directly.
+        const delay = this.compactAction ? 700 : 0;
+        this.hoverTimer = setTimeout(() => {
+          if (this.pointerInside && this.view === 'compact') this.openExpanded(undefined, true);
+        }, delay);
+      }
+      return;
     }
+    this.armLeave();
   }
 
-  private onGhost(onNow: boolean) {
-    const changed = onNow !== this.ghost;
-    this.ghost = onNow;
-    this.info = { ...this.info, ghost: onNow };
-    if (!changed) return;
-    if (onNow) {
-      // A click-through island can't be folded by hand, so settle it first.
-      if (this.view === 'expanded' || this.view === 'full') this.setView('compact');
-      this.toast(this.t('toast.ghostOn'), this.t('toast.ghostOnSub'), 'info', 3200);
-    } else {
-      this.toast(this.t('toast.ghostOff'), this.t('toast.ghostOffSub'), 'info', 2400);
-    }
+  /** The cursor left: fold away, unless something is being edited or decided. */
+  private armLeave() {
+    clearTimeout(this.leaveTimer);
+    this.leaveTimer = setTimeout(() => {
+      if (this.pointerInside || this.busy()) return;
+      if (this.view === 'expanded' || this.view === 'full' || this.view === 'settings') this.collapse(false);
+    }, LEAVE_MS);
+  }
+
+  /** Work in progress keeps the notch open (forms, unsaved settings, dialogs, drags). */
+  private busy(): boolean {
+    return this.dialogOpen || this.holds > 0 || this.lyricsAsk || (this.view === 'settings' && this.dirty);
+  }
+
+  /** A component keeps the notch open while the user drags (seek bar, volume, shortcut recorder). */
+  hold(on: boolean) {
+    this.holds = Math.max(0, this.holds + (on ? 1 : -1));
+    if (!on && !this.pointerInside) this.armLeave();
   }
 
   private onVisible(onNow: boolean) {
     this.info = { ...this.info, visible: onNow };
-    if (!onNow && !['settings', 'quickadd', 'confirm', 'exit'].includes(this.view)) {
+    if (!onNow && !['settings', 'form', 'confirm', 'exit', 'welcome'].includes(this.view)) {
       this.view = 'compact';
       this.peek = false;
     }
   }
 
   private onCommand(cmd: string) {
-    if (cmd === 'quickadd') this.openQuickAdd();
+    if (!this.ready || this.view === 'welcome') return;
+    if (cmd === 'quickadd') this.openForm();
     else if (cmd === 'settings') this.enterSettings();
     else if (cmd === 'expand') this.openExpanded();
   }
 
   private onNotice(p: { key: string; count: number }) {
     if (p.key === 'importedV3') {
-      this.toast(this.t('toast.imported'), this.t('toast.importedSub', { n: p.count }), 'success', 3600);
+      this.toast(this.t('toast.imported'), this.t('toast.importedSub', { n: p.count }), 'success', 3600, 'speed');
       if (this.view === 'full') void this.loadReport();
     }
+  }
+
+  private warnShortcuts(failed: string[]) {
+    if (!failed.length) return;
+    const key = this.settings.shortcutQuick;
+    setTimeout(
+      () => this.toast(this.t('toast.shortcutFailed', { key }), this.t('toast.shortcutFailedSub'), 'warning', 5200),
+      600,
+    );
+  }
+
+  /** Reminder shortcut as shown in hints (`Ctrl+Alt+R`). */
+  get quickKey(): string {
+    return this.settings.shortcutQuick || '—';
   }
 
   // ====================================================== navigation
@@ -390,24 +798,60 @@ class Store {
     if (this.exiting && v !== 'exit') return;
     this.peek = peek && v === 'expanded';
     if (v === this.view) return;
+    // Folded away: nothing can still be holding the notch open.
+    if (v === 'compact') this.holds = 0;
     this.view = v;
   }
 
   private rememberReturn() {
-    if (BASE_VIEWS.includes(this.view)) this.returnView = this.view;
+    if (RETURNABLE.includes(this.view)) this.returnView = this.view;
   }
 
-  openExpanded(module?: ModuleId, peek = false) {
+  openExpanded(page?: PageId, peek = false) {
     clearTimeout(this.hoverTimer);
-    if (module) this.module = module;
-    else if (this.view === 'compact') this.module = moduleOf(this.primary);
+    let target = page;
+    if (!target && this.view === 'compact') {
+      // Music opens Home (its mini player leads to the Media page).
+      const p = this.primary;
+      target = p && p.source !== 'media' ? pageOf(p) : 'home';
+    }
+    if (target) this.goPage(target, true);
     this.setView('expanded', peek);
+    this.staleSync();
   }
 
-  openFull(module?: ModuleId) {
-    if (module) this.module = module;
+  goPage(p: PageId, silent = false) {
+    const list = this.pages;
+    if (!list.includes(p)) p = list[0] ?? 'home';
+    const from = list.indexOf(this.activePage);
+    const to = list.indexOf(p);
+    this.pageDir = to >= from ? 1 : -1;
+    this.page = p;
+    if (!silent) this.staleSync();
+  }
+
+  /** Dot scroll: previous / next page; past the last page comes the first again. */
+  stepPage(dir: 1 | -1): boolean {
+    const list = this.pages;
+    if (list.length < 2) return false;
+    const i = Math.max(0, list.indexOf(this.activePage));
+    this.goPage(list[(i + dir + list.length) % list.length]);
+    this.pageDir = dir;
+    if (this.view === 'expanded' && this.peek) {
+      // Browsing pages pins the notch open.
+      this.peek = false;
+    }
+    return true;
+  }
+
+  private staleSync() {
+    const p = this.activePage;
+    if ((p === 'home' || p === 'calendar') && this.google.connected) api.googleSyncNow(false).catch(() => {});
+  }
+
+  openFull() {
     this.setView('full');
-    if (this.activeModule === 'speed') void this.loadReport();
+    void this.loadReport();
   }
 
   collapse(suppressHover = true) {
@@ -419,29 +863,32 @@ class Store {
     this.bounceSeq++;
   }
 
-  /** Click on the island's background (not on a button). */
-  tapIsland() {
+  /** Click on the notch's background (not on a button). */
+  tapNotch() {
     switch (this.view) {
       case 'compact':
         clearTimeout(this.hoverTimer);
         this.openExpanded();
         break;
       case 'expanded':
+        // A stray click on the background no longer folds the notch: moving
+        // away, Esc or a right click does.
         if (this.peek) {
           this.peek = false;
           this.bounce();
-        } else {
-          this.collapse();
         }
         break;
       case 'toast':
+        if (this.toastData.page) this.openExpanded(this.toastData.page);
+        else this.dismissTransient();
+        break;
       case 'alert':
         this.dismissTransient();
         break;
     }
   }
 
-  /** Esc / right click: one step back, like V.3. */
+  /** Esc / right click: one step back. */
   back() {
     switch (this.view) {
       case 'settings':
@@ -453,8 +900,11 @@ class Store {
       case 'expanded':
         this.collapse();
         break;
-      case 'quickadd':
-        this.closeQuickAdd();
+      case 'form':
+        this.formCancel();
+        break;
+      case 'drop':
+        this.setView(this.dropReturn);
         break;
       case 'toast':
       case 'alert':
@@ -466,7 +916,7 @@ class Store {
     }
   }
 
-  /** The window lost focus (click elsewhere): fold away like tapping outside on iPhone. */
+  /** The window lost focus (click elsewhere): fold away. */
   onBlur() {
     clearTimeout(this.blurTimer);
     if (this.dialogOpen) return;
@@ -474,16 +924,16 @@ class Store {
       if (this.dialogOpen || document.hasFocus()) return;
       if ((this.view === 'expanded' && !this.peek) || this.view === 'full') this.collapse(false);
       else if (this.view === 'settings' && !this.dirty) this.collapse(false);
-      else if (this.view === 'quickadd' && !this.qaText.trim()) this.closeQuickAdd();
+      else if (this.view === 'form' && !this.formDirty()) this.closeForm();
     }, 140);
   }
 
   // ====================================================== transients
 
-  toast(title: string, sub = '', kind: ToastKind = 'success', ms = 2600) {
+  toast(title: string, sub = '', kind: ToastKind = 'success', ms = 2600, page: PageId | null = null) {
     if (!this.ready || HOLD_POPUPS.includes(this.view) || this.view === 'alert') return;
     this.rememberReturn();
-    this.toastData = { title: clip(title, 44), sub: clip(sub, 52), kind };
+    this.toastData = { title: clip(title, 44), sub: clip(sub, 52), kind, page };
     this.toastSeq++;
     this.setView('toast');
     this.armTransient(ms);
@@ -532,7 +982,9 @@ class Store {
     if (this.seen.has(key)) return;
     this.seen.add(key);
     if (this.seen.size > 400) this.seen = new Set([...this.seen].slice(-200));
-    if (!this.info.visible) return; // Windows notifications cover a hidden island
+    this.logNotice(a, key);
+    if (!this.info.visible) return; // Windows notifications cover a hidden notch
+    if (a.source === 'speed' && !this.settings.alertPopup) return;
     if (!this.queue.includes(a.id)) this.queue.push(a.id);
     this.pumpPopups();
   }
@@ -557,20 +1009,25 @@ class Store {
     this.armTransient(alertDurationMs(next));
   }
 
-  /** Runs an activity button (snooze / done / open / dismiss / settings…). */
+  /** Runs an activity button (snooze / done / join / open / dismiss / next…). */
   async act(a: Activity, action: string) {
+    if (a.source === 'update' && action === 'install') {
+      if (this.view === 'alert' && this.alertId === a.id) this.dismissTransient();
+      void this.installUpdate();
+      return;
+    }
     if (action === 'settings') {
       api.activityAction(a.id, 'dismiss').catch(() => {});
-      this.enterSettings();
+      this.enterSettings('calendar');
       return;
     }
     if (this.view === 'alert' && this.alertId === a.id) this.dismissTransient();
     try {
       await api.activityAction(a.id, action);
       if (a.source === 'reminder' && action === 'snooze') {
-        this.toast(this.t('rem.snoozed', { n: this.settings.snoozeMinutes }), a.title, 'info');
+        this.toast(this.t('rem.snoozed', { n: this.settings.snoozeMinutes }), a.title, 'info', 2600, 'reminders');
       } else if (a.source === 'reminder' && action === 'done') {
-        this.toast(this.t('rem.completed'), a.title, 'success');
+        this.toast(this.t('rem.completed'), a.title, 'success', 2600, 'reminders');
       }
     } catch (e) {
       this.fail(e);
@@ -588,50 +1045,136 @@ class Store {
     };
   }
 
-  /** Right-hand label of a compact activity: countdown or "now". */
+  /** Time left label of a countdown in the resting notch: `12m`, `0:45`, `Sekarang`. */
   compactLabel(a: Activity): string {
     const at = a.startsAt ?? this.now;
-    if (a.source === 'calendar') {
-      return this.now >= at ? this.t('cal.now') : (fmtCountdown(this.lang, at, this.now) ?? this.t('cal.now'));
-    }
-    if (a.kind === 'due') return this.t('rem.now');
+    const left = at - this.now;
+    if (a.source === 'timer') return fmtTimer(left);
+    if (a.source === 'reminder' && a.kind === 'due') return this.t('rem.now');
+    if (left > 0 && left <= 60_000) return fmtTimer(left);
+    if (a.source === 'calendar' && left <= 0) return this.t('cal.now');
     return fmtCountdown(this.lang, at, this.now) ?? this.t('rem.now');
   }
 
+  /** Left / right text of the idle resting notch. */
+  faceText(side: 'left' | 'right'): string {
+    const s = this.settings;
+    const slot = side === 'left' ? s.faceLeft : s.faceRight;
+    switch (slot) {
+      case 'clockDate':
+        return `${fmtClock(this.now)} · ${fmtDateTiny(this.lang, this.now)}`;
+      case 'clock':
+        return fmtClock(this.now);
+      case 'speed': {
+        const d = speedParts(this.tick.down);
+        const u = speedParts(this.tick.up);
+        return `↓ ${d[0]} ${d[1]}  ↑ ${u[0]} ${u[1]}`;
+      }
+      case 'today':
+        return this.t('face.today', { v: fmtTotal(this.tick.todayRecv + this.tick.todaySent) });
+      case 'next': {
+        const n = this.faceNext;
+        return n ? `${clip(n.title, 22)} ${fmtWhen(this.lang, n.at, this.now)}` : '';
+      }
+      default:
+        return '';
+    }
+  }
+
+  /** The next reminder / event within a day (resting notch). */
+  get faceNext(): NextItem | null {
+    const n = this.nextItems.find((i) => i.at >= this.now - 60_000);
+    return n && n.at - this.now < 24 * 3_600_000 ? n : null;
+  }
+
   // ====================================================== sizes
+
+  /** Natural height reported by a measured view (only for the current content). */
+  setMeasured(key: string, h: number) {
+    if (key !== this.contentKey) return;
+    const view = key.split(':')[0];
+    const v = Math.ceil(h);
+    if (this.measured[view] !== v) this.measured = { ...this.measured, [view]: v };
+  }
+
+  private compactWidth(kind: CompactKind): number {
+    const p = this.primary;
+    const label = (txt: string) => textWidth(txt, FONT_MONO);
+    switch (kind) {
+      case 'idle': {
+        const l = this.faceText('left');
+        const r = this.faceText('right');
+        const lw = textWidth(l, FONT_COMPACT);
+        const rw = r ? textWidth(r, FONT_COMPACT) + 12 : 0;
+        return fitWidth(14 + lw + (r ? 22 + rw : 0) + 14, COMPACT_MIN, COMPACT_MAX);
+      }
+      case 'due':
+      case 'countdown': {
+        if (!p) return COMPACT_MIN;
+        const join = p.actions.includes('join') ? 8 + 50 : 0;
+        return fitWidth(6 + 22 + 8 + textWidth(p.title, FONT_COMPACT) + 12 + label(this.compactLabel(p)) + join + 14, 180, COMPACT_MAX);
+      }
+      case 'timer': {
+        if (!p) return COMPACT_MIN;
+        return fitWidth(6 + 22 + 8 + textWidth(this.timerLabel(), FONT_COMPACT) + 12 + label(this.compactLabel(p)) + 14, 160, 240);
+      }
+      case 'media': {
+        const text = this.compactLyric() ?? this.media?.title ?? '';
+        // padding 18 · cover 18 · gap 10 · title · gap 10 · equalizer 14 · padding 18
+        return fitWidth(18 + 18 + 10 + textWidth(text, FONT_COMPACT) + 10 + 14 + 18, 190, COMPACT_MAX);
+      }
+      default:
+        return COMPACT_MIN;
+    }
+  }
+
+  timerLabel(): string {
+    const ph = this.timer.phase;
+    if (ph === 'focus') return this.t('timer.focus');
+    if (ph === 'break') return this.t('timer.break');
+    if (ph === 'long') return this.t('timer.long');
+    return this.t('timer.title');
+  }
 
   private computeSize(): Size {
     const v = this.view;
     const base = VIEW_SIZES[v];
     if (v === 'compact') {
-      const p = this.primary;
-      if (!p) return base;
-      const w = 16 + 22 + 9 + textWidth(p.title, FONT_COMPACT) + 14 + textWidth(this.compactLabel(p), FONT_MONO) + 18;
-      return { ...base, w: fitWidth(w, COMPACT_MIN, COMPACT_MAX) };
+      const kind = this.compactKind;
+      if (kind === 'tucked') return TUCKED;
+      const h = this.settings.slim ? COMPACT_H_SLIM : COMPACT_H;
+      return { w: this.compactWidth(kind), h, r: h / 2 };
     }
     if (v === 'toast') {
       const d = this.toastData;
       const tw = Math.max(textWidth(d.title, FONT_BODY_B), textWidth(d.sub, FONT_SMALL));
-      return { ...base, w: fitWidth(58 + tw + 30, 230, 420) };
+      return { ...base, w: fitWidth(54 + tw + 26, 220, 400) };
     }
     if (v === 'alert' && this.alertAct?.source === 'speed') {
       const s = this.speedAlertText(this.alertAct);
       const tw = Math.max(textWidth(s.title, FONT_BODY_B), textWidth(s.sub, FONT_SMALL));
       const vw = textWidth(`↓ ${s.value}`, FONT_MONO);
-      return { w: fitWidth(58 + tw + 24 + vw + 22, 260, 430), h: 64, r: 32 };
+      return { w: fitWidth(54 + tw + 24 + vw + 22, 260, 420), h: 58, r: 26 };
+    }
+    if (v === 'drop') return this.dropSize;
+    if (MEASURED.includes(v)) {
+      const h = this.measured[v];
+      return { ...base, h: h ? clamp(h, 40, maxHeight(v)) : base.h };
     }
     return base;
   }
 
   // ====================================================== settings
 
-  enterSettings() {
+  enterSettings(tab?: Store['settingsTab']) {
     if (this.exiting) return;
     if (this.view !== 'settings') {
-      this.form = { ...this.settings };
+      this.sform = structuredClone($state.snapshot(this.settings) as Settings);
       this.saveState = 'idle';
     }
+    if (tab) this.settingsTab = tab;
     this.setView('settings');
+    api.notchFocus().catch(() => {});
   }
 
   settingsBack() {
@@ -646,14 +1189,14 @@ class Store {
       secondary: this.t('confirm.cancel'),
       danger: true,
       onPrimary: () => {
-        this.form = { ...this.settings };
+        this.sform = structuredClone($state.snapshot(this.settings) as Settings);
         this.setView('expanded');
       },
     });
   }
 
   discardSettings() {
-    this.form = { ...this.settings };
+    this.sform = structuredClone($state.snapshot(this.settings) as Settings);
   }
 
   async saveSettings() {
@@ -661,10 +1204,13 @@ class Store {
     this.saveState = 'saving';
     const started = Date.now();
     try {
-      const saved = await api.settingsSave(cleanSettings($state.snapshot(this.form) as Settings));
+      const next = cleanSettings($state.snapshot(this.sform) as Settings);
+      // Switching lyrics on here shows the LRCLIB note right under the switch.
+      if (next.lyricsEnabled) next.lyricsConsent = true;
+      const saved = await api.settingsSave(next);
       await new Promise((r) => setTimeout(r, Math.max(0, 380 - (Date.now() - started))));
       this.settings = saved;
-      this.form = { ...saved };
+      this.sform = structuredClone(saved);
       this.saveState = 'saved';
       setTimeout(() => {
         if (this.saveState === 'saved') this.saveState = 'idle';
@@ -673,6 +1219,46 @@ class Store {
       this.saveState = 'idle';
       this.fail(e);
     }
+  }
+
+  /** Saves a few settings right away (outside the Settings screen). */
+  async saveNow(patch: Partial<Settings>): Promise<boolean> {
+    try {
+      const wasClean = !this.dirty;
+      const saved = await api.settingsSave(cleanSettings({ ...(this.settings as Settings), ...patch }));
+      this.settings = saved;
+      if (wasClean) this.sform = structuredClone(saved);
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+  }
+
+  // ====================================================== welcome
+
+  async finishWelcome(use: { agenda: boolean; music: boolean; focus: boolean; speed: boolean }) {
+    const pages: PageId[] = ['home'];
+    if (use.agenda) pages.push('reminders', 'calendar');
+    if (use.music) pages.push('media');
+    if (use.focus) pages.push('timer');
+    if (use.speed) pages.push('speed');
+    if (pages.length === 1) pages.push('reminders');
+    const onlySpeed = use.speed && !use.agenda && !use.music && !use.focus;
+    const ok = await this.saveNow({
+      onboarded: true,
+      pages,
+      mediaEnabled: use.music,
+      faceLeft: onlySpeed ? 'speed' : 'clockDate',
+      faceRight: onlySpeed ? 'today' : 'next',
+    });
+    if (!ok) return;
+    this.view = 'compact';
+    setTimeout(
+      () => this.toast(this.t('toast.welcome'), this.t('toast.welcomeSub', { key: this.quickKey }), 'info', 4500),
+      450,
+    );
+    this.warnShortcuts(this.info.shortcutErrors);
   }
 
   // ====================================================== speed
@@ -692,7 +1278,7 @@ class Store {
     try {
       await api.speedResetSession();
       this.tick = { ...this.tick, sessionRecv: 0, sessionSent: 0 };
-      this.toast(this.t('toast.sessionReset'), this.t('toast.sessionResetSub'), 'success');
+      this.toast(this.t('toast.sessionReset'), this.t('toast.sessionResetSub'), 'success', 2600, 'speed');
     } catch (e) {
       this.fail(e);
     }
@@ -719,13 +1305,31 @@ class Store {
     this.dialogOpen = true;
     try {
       const url = renderReportPng(rep, this.lang);
-      const path = await api.exportReportPng(url, `Island-${rep.mode}-${rep.today}.png`);
+      const path = await api.exportReportPng(url, `Vizels-${rep.mode}-${rep.today}.png`);
       if (path) this.toast(this.t('toast.exported'), basename(path), 'success', 3000);
     } catch (e) {
       this.toast(this.t('toast.exportFailed'), errText(e), 'warning', 3600);
     } finally {
       this.dialogOpen = false;
     }
+  }
+
+  /** Settings → Media: folder with `.lrc` files (goes into the edited copy). */
+  async pickLyricsFolder() {
+    this.dialogOpen = true;
+    try {
+      const [picked] = await api.attachmentPick('folder');
+      if (picked) this.sform.lyricsFolder = picked.target;
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.dialogOpen = false;
+    }
+  }
+
+  /** The shortcut recorder releases the global shortcuts while it listens. */
+  pauseShortcuts(paused: boolean) {
+    api.shortcutsPause(paused).catch(() => {});
   }
 
   async importV3() {
@@ -742,10 +1346,17 @@ class Store {
     }
   }
 
-  // ====================================================== island controls
+  // ====================================================== notch controls
 
-  toggleGhost() {
-    api.islandSetGhost(!this.ghost).catch((e) => this.fail(e));
+  askQuit() {
+    this.confirm({
+      title: this.t('confirm.quitTitle'),
+      msg: this.t('confirm.quitMsg'),
+      primary: this.t('confirm.quit'),
+      secondary: this.t('confirm.cancel'),
+      danger: true,
+      onPrimary: () => this.quit(),
+    });
   }
 
   quit() {
@@ -769,38 +1380,6 @@ class Store {
     }
   }
 
-  openQuickAdd(edit: Reminder | null = null) {
-    if (this.exiting || this.view === 'confirm') return;
-    if (this.view !== 'quickadd') {
-      this.qaReturn = BASE_VIEWS.includes(this.view) ? this.view : this.returnView;
-    }
-    this.editing = edit;
-    this.qaText = edit ? reminderToText(edit, this.lang, Date.now()) : '';
-    this.setView('quickadd');
-    api.islandFocus().catch(() => {});
-  }
-
-  closeQuickAdd() {
-    if (this.view !== 'quickadd') return;
-    this.setView(this.qaReturn);
-    this.pumpPopups();
-  }
-
-  async submitQuickAdd(p: ParsedReminder): Promise<boolean> {
-    const title = p.title.trim() || this.t('qa.untitled');
-    try {
-      if (this.editing) await api.reminderUpdate(this.editing.id, title, p.dueAt, p.repeat);
-      else await api.reminderAdd(title, p.dueAt, p.repeat);
-    } catch (e) {
-      this.fail(e);
-      return false;
-    }
-    this.qaText = '';
-    this.closeQuickAdd();
-    this.toast(this.t('rem.saved'), `${title} · ${fmtDue(this.lang, p.dueAt, Date.now())}`, 'success', 2800);
-    return true;
-  }
-
   completeReminder(r: Reminder) {
     api.reminderComplete(r.id).catch((e) => this.fail(e));
   }
@@ -819,10 +1398,305 @@ class Store {
       onPrimary: () => {
         api
           .reminderDelete(r.id)
-          .then(() => this.toast(this.t('rem.deleted'), r.title, 'info'))
+          .then(() => this.toast(this.t('rem.deleted'), r.title, 'info', 2600, 'reminders'))
           .catch((e) => this.fail(e));
       },
     });
+  }
+
+  // ---------------------------------------------------- attachments (saved)
+
+  openAttachment(a: Attachment) {
+    if (a.missing) {
+      void this.relinkAttachment(a);
+      return;
+    }
+    if (a.kind === 'file' && isExecutable(a.target)) {
+      this.confirm({
+        title: this.t('att.execTitle'),
+        msg: this.t('att.execMsg', { name: clip(a.name, 40) }),
+        primary: this.t('att.open'),
+        secondary: this.t('confirm.cancel'),
+        danger: true,
+        onPrimary: () => api.attachmentOpen(a.id, true).catch((e) => this.fail(e)),
+      });
+      return;
+    }
+    api.attachmentOpen(a.id, false).catch((e) => {
+      if (errText(e) === 'missing') void this.refreshReminders();
+      this.toast(this.t('att.openFailed'), a.name, 'warning', 3200);
+    });
+  }
+
+  revealAttachment(a: Attachment) {
+    if (a.kind === 'link' || a.missing) return;
+    api.attachmentReveal(a.id).catch(() => this.toast(this.t('att.openFailed'), a.name, 'warning', 3200));
+  }
+
+  async relinkAttachment(a: Attachment) {
+    this.dialogOpen = true;
+    try {
+      const fixed = await api.attachmentRelink(a.id, a.kind);
+      if (fixed) {
+        await this.refreshReminders();
+        this.toast(this.t('att.relinked'), fixed.name, 'success', 2600, 'reminders');
+      }
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.dialogOpen = false;
+    }
+  }
+
+  // ---------------------------------------------------- reminder form
+
+  /** Opens the form for a new reminder, an existing one, or with dropped files. */
+  openForm(edit: Reminder | null = null, files: AttachmentDraft[] = []) {
+    if (this.exiting || this.view === 'confirm') return;
+    if (this.view !== 'form') {
+      this.formReturn = RETURNABLE.includes(this.view) ? this.view : this.returnView;
+      if (this.view === 'drop') this.formReturn = this.dropReturn;
+    }
+    const f = emptyForm(Date.now());
+    if (edit) {
+      f.editingId = edit.id;
+      f.text = edit.title;
+      f.dueAt = edit.snoozedUntil ?? edit.dueAt;
+      f.repeat = edit.repeat;
+      f.manual = true;
+      f.files = edit.attachments.map((a) => ({
+        key: fileKey(),
+        id: a.id,
+        kind: a.kind,
+        target: a.target,
+        name: a.name,
+        size: a.size,
+        missing: a.missing,
+      }));
+    }
+    this.rf = f;
+    this.formBase = JSON.stringify(this.formSnapshot());
+    if (files.length) this.formAddFiles(files);
+    this.setView('form');
+    api.notchFocus().catch(() => {});
+  }
+
+  /** The form as saved data (dirty check). */
+  private formBase = '';
+  private formSnapshot() {
+    return {
+      text: this.rf.text,
+      due: this.rf.manual ? this.rf.dueAt : null,
+      repeat: this.rf.manual ? this.rf.repeat : null,
+      files: this.rf.files.map((f) => `${f.kind}:${f.target}`),
+    };
+  }
+
+  formDirty(): boolean {
+    return JSON.stringify(this.formSnapshot()) !== this.formBase;
+  }
+
+  /** Parsed text (drives date / time / repeat until they are set by hand). */
+  formParsed() {
+    return parseQuickAdd(this.rf.text, new Date(this.now));
+  }
+
+  formDue(): number {
+    return this.rf.manual ? this.rf.dueAt : this.formParsed().dueAt;
+  }
+
+  formRepeat(): Repeat {
+    return this.rf.manual ? this.rf.repeat : this.formParsed().repeat;
+  }
+
+  formTitle(): string {
+    const text = this.rf.text.trim();
+    if (this.rf.manual) return text;
+    return this.formParsed().title || text;
+  }
+
+  /** Freezes the parsed values so chips / popovers can change them. */
+  private formTakeOver() {
+    if (this.rf.manual) return;
+    const p = this.formParsed();
+    this.rf.dueAt = p.dueAt;
+    this.rf.repeat = p.repeat;
+    this.rf.manual = true;
+    // The chips now hold the time: keep only the description in the field.
+    if ((p.hasTime || p.hasDate || p.repeat !== 'none') && p.title) this.rf.text = p.title;
+  }
+
+  formSetDue(ms: number) {
+    this.formTakeOver();
+    this.rf.dueAt = Math.round(ms / 1000) * 1000;
+  }
+
+  formAdd(ms: number) {
+    this.formTakeOver();
+    const base = Math.max(this.rf.dueAt, Date.now());
+    this.rf.dueAt = base + ms;
+  }
+
+  formSetRepeat(r: Repeat) {
+    this.formTakeOver();
+    this.rf.repeat = r;
+  }
+
+  formTogglePop(p: FormPop) {
+    this.rf.pop = this.rf.pop === p ? null : p;
+  }
+
+  formAddFiles(list: AttachmentDraft[]) {
+    for (const d of list) {
+      if (this.rf.files.length >= 20) {
+        this.rf.note = this.t('form.tooMany');
+        return;
+      }
+      // The same file twice is simply ignored.
+      if (this.rf.files.some((f) => sameTarget(f, d))) continue;
+      this.rf.files.push({ ...d, key: fileKey() });
+    }
+    this.rf.note = '';
+    if (this.rf.text.trim()) this.rf.invalid = false;
+  }
+
+  formRemoveFile(key: string) {
+    this.rf.files = this.rf.files.filter((f) => f.key !== key);
+    this.rf.note = '';
+  }
+
+  async formPick(kind: 'file' | 'folder') {
+    this.dialogOpen = true;
+    try {
+      const picked = await api.attachmentPick(kind);
+      if (picked.length) this.formAddFiles(picked);
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.dialogOpen = false;
+      api.notchFocus().catch(() => {});
+    }
+  }
+
+  formAddLink(url: string, name: string) {
+    this.formAddFiles([{ kind: 'link', target: url, name }]);
+    this.rf.pop = null;
+  }
+
+  /** Batal / Esc: closes a popover first, asks before throwing away input. */
+  formCancel() {
+    if (this.rf.pop) {
+      this.rf.pop = null;
+      return;
+    }
+    if (!this.formDirty()) {
+      this.closeForm();
+      return;
+    }
+    const parts: string[] = [];
+    if (this.rf.text.trim()) parts.push(this.t('discard.text'));
+    if (this.rf.manual) parts.push(this.t('discard.time'));
+    if (this.rf.files.length) parts.push(this.t('discard.files', { n: this.rf.files.length }));
+    const what =
+      parts.length > 1 ? `${parts.slice(0, -1).join(', ')} ${this.t('list.and')} ${parts[parts.length - 1]}` : parts[0] ?? '';
+    const cap = what ? what.charAt(0).toUpperCase() + what.slice(1) : '';
+    this.confirm({
+      title: this.t('discard.title'),
+      msg: this.t('discard.msg', { what: cap }),
+      primary: this.t('discard.discard'),
+      secondary: this.t('discard.keep'),
+      danger: true,
+      keys: true,
+      onPrimary: () => this.closeForm(),
+    });
+  }
+
+  closeForm() {
+    if (this.view !== 'form' && this.view !== 'confirm') return;
+    this.rf.pop = null;
+    this.setView(this.formReturn === 'form' ? 'compact' : this.formReturn);
+    this.pumpPopups();
+  }
+
+  async submitForm(): Promise<boolean> {
+    const text = this.rf.text.trim();
+    if (!text) {
+      if (this.rf.files.length) {
+        this.rf.invalid = true;
+        this.rf.shake++;
+      }
+      return false;
+    }
+    const title = this.formTitle() || this.t('form.untitled');
+    const due = this.formDue();
+    const repeat = this.formRepeat();
+    const files: AttachmentDraft[] = this.rf.files.map((f) => ({
+      kind: f.kind,
+      target: f.target,
+      name: f.name ?? null,
+      size: f.size ?? null,
+      id: f.id ?? null,
+    }));
+    const editing = this.rf.editingId;
+    try {
+      if (editing != null) await api.reminderUpdate(editing, title, due, repeat, files);
+      else await api.reminderAdd(title, due, repeat, files);
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+    this.closeForm();
+    this.toast(
+      this.t(editing != null ? 'rem.updated' : 'rem.saved'),
+      `${title} · ${fmtDue(this.lang, due, Date.now())}`,
+      'success',
+      2800,
+      'reminders',
+    );
+    return true;
+  }
+
+  // ---------------------------------------------------- drag & drop onto the notch
+
+  private onDragDrop(e: DragDrop) {
+    if (!this.ready || this.exiting || this.view === 'welcome') return;
+    switch (e.type) {
+      case 'enter':
+        if (!e.paths?.length) return;
+        this.dropping = true;
+        if (this.view !== 'form' && this.view !== 'confirm' && this.view !== 'drop') {
+          this.dropReturn = RETURNABLE.includes(this.view) ? this.view : 'compact';
+          // Never shrink under the cursor (a smaller drop zone would lose the drag).
+          const cur = this.size;
+          this.dropSize = {
+            w: Math.max(VIEW_SIZES.drop.w, cur.w),
+            h: Math.max(VIEW_SIZES.drop.h, cur.h),
+            r: VIEW_SIZES.drop.r,
+          };
+          this.setView('drop');
+        }
+        break;
+      case 'leave':
+        this.dropping = false;
+        if (this.view === 'drop') this.setView(this.dropReturn);
+        break;
+      case 'drop': {
+        this.dropping = false;
+        const paths = e.paths ?? [];
+        if (!paths.length) {
+          if (this.view === 'drop') this.setView(this.dropReturn);
+          return;
+        }
+        api
+          .attachmentInspect(paths)
+          .then((files) => {
+            if (this.view === 'form') this.formAddFiles(files);
+            else this.openForm(null, files);
+          })
+          .catch((err) => this.fail(err));
+        break;
+      }
+    }
   }
 
   // ====================================================== google
@@ -831,7 +1705,7 @@ class Store {
     try {
       const s = await api.googleConnect();
       this.google = s;
-      if (s.connected) this.toast(this.t('toast.googleConnected'), s.email ?? '', 'success', 3000);
+      if (s.connected) this.toast(this.t('toast.googleConnected'), s.email ?? '', 'success', 3000, 'calendar');
     } catch (e) {
       this.toast(this.t('toast.error'), googleErrorText(this.lang, errText(e)), 'warning', 4200);
     }
@@ -851,7 +1725,7 @@ class Store {
   private async disconnectGoogle() {
     try {
       this.google = await api.googleDisconnect();
-      this.gdata = { events: [], tasks: [] };
+      this.gdata = { events: [], tasks: [], calendars: [] };
       this.toast(this.t('toast.googleDisconnected'), '', 'info');
     } catch (e) {
       this.fail(e);
@@ -861,14 +1735,291 @@ class Store {
   syncGoogle() {
     if (this.syncing) return;
     this.syncing = true;
-    api.googleSyncNow().catch((e) => this.fail(e));
+    api.googleSyncNow(true).catch((e) => this.fail(e));
     setTimeout(() => (this.syncing = false), 1400);
   }
 
-  // ====================================================== media
+  joinMeeting(url: string) {
+    if (!/^https:\/\//.test(url)) return;
+    this.openUrl(url);
+  }
 
-  mediaControl(action: 'toggle' | 'next' | 'prev') {
-    api.mediaControl(action).catch((e) => this.fail(e));
+  // ====================================================== media & lyrics
+
+  mediaControl(action: MediaAction, value: number | null = null) {
+    const d = this.mediaData;
+    if (action === 'toggle' && d) {
+      this.playOverride = { playing: !d.playing, until: Date.now() + 2500, key: d.trackKey };
+    }
+    api.mediaControl(action, value).catch((e) => {
+      this.playOverride = null;
+      if (errText(e) !== 'no_audio_session') this.fail(e);
+    });
+  }
+
+  /** Volume slider: sent while dragging (at most every 50 ms, plus the last value). */
+  setVolume(v: number) {
+    const level = clamp(v, 0, 1);
+    clearTimeout(this.volumeTimer);
+    const wait = 50 - (Date.now() - this.volumeSentAt);
+    if (wait <= 0) {
+      this.volumeSentAt = Date.now();
+      this.mediaControl('volume', level);
+    } else {
+      this.volumeTimer = setTimeout(() => {
+        this.volumeSentAt = Date.now();
+        this.mediaControl('volume', level);
+      }, wait);
+    }
+  }
+
+  /** Playback position now (interpolated between GSMTC updates). */
+  mediaPos(at: number = this.now): number {
+    const d = this.mediaData;
+    return d ? this.mediaPosRaw(d, at) : 0;
+  }
+
+  private mediaPosRaw(d: MediaData, at: number): number {
+    if (!d.durationMs) return 0;
+    const live = d.playing && d.positionAt > 0 ? at - d.positionAt : 0;
+    return clamp(d.positionMs + live, 0, d.durationMs);
+  }
+
+  // ====================================================== notification history
+
+  private logNotice(a: Activity, key: string) {
+    if (this.notices.some((n) => n.key === key)) return;
+    const link = a.source === 'calendar' ? (str(a.data?.joinUrl) ?? str(a.data?.link)) : null;
+    const item: NoticeItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      key,
+      source: a.source,
+      title: a.source === 'speed' ? this.speedAlertText(a).title : a.title,
+      at: Date.now(),
+      link,
+      page: pageOf(a),
+    };
+    this.notices = [item, ...this.notices].slice(0, NOTICE_MAX);
+    saveNotices(this.notices);
+  }
+
+  /** Opens what a notification is about: the meeting / event, or its page. */
+  openNotice(n: NoticeItem) {
+    if (n.link) {
+      this.openUrl(n.link);
+      return;
+    }
+    this.goPage(n.page);
+  }
+
+  dismissNotice(id: string) {
+    this.notices = this.notices.filter((n) => n.id !== id);
+    saveNotices(this.notices);
+  }
+
+  clearNotices() {
+    this.notices = [];
+    saveNotices(this.notices);
+  }
+
+  // ====================================================== updates
+
+  private updating() {
+    return ['checking', 'download', 'install'].includes(this.update.status);
+  }
+
+  async checkUpdate() {
+    if (this.updating()) return;
+    this.update = { ...this.update, status: 'checking', error: '' };
+    try {
+      const info = await api.updateCheck();
+      this.update = { status: info ? 'available' : 'latest', info, percent: -1, error: '' };
+    } catch (e) {
+      this.update = { status: 'error', info: null, percent: -1, error: errText(e) };
+    }
+  }
+
+  async installUpdate() {
+    if (this.updating()) return;
+    this.update = { ...this.update, status: 'download', percent: -1, error: '' };
+    this.toast(this.t('upd.downloading'), this.t('upd.restartNote'), 'info', 5000);
+    try {
+      // Windows closes Vizels while the installer runs; it opens again by itself.
+      await api.updateInstall();
+    } catch (e) {
+      this.update = { ...this.update, status: 'error', percent: -1, error: errText(e) };
+      this.fail(e);
+    }
+  }
+
+  private onUpdateProgress(p: { phase: 'download' | 'install' | 'error'; percent: number; error: string | null }) {
+    if (p.phase === 'error') {
+      this.update = { ...this.update, status: 'error', percent: -1, error: p.error ?? '' };
+      return;
+    }
+    this.update = { ...this.update, status: p.phase, percent: p.percent };
+  }
+
+  // ====================================================== weather
+
+  private wxSeq = 0;
+
+  async refreshWeather() {
+    const seq = ++this.wxSeq;
+    const s = this.settings;
+    const city = s.weatherCity.trim();
+    if (!s.weatherEnabled || (!city && !s.weatherAuto)) {
+      this.weather = null;
+      this.weatherError = false;
+      return;
+    }
+    // A city typed after an automatic reading (or the reverse) must not
+    // briefly show the old place's weather under the new label.
+    const sameKind = this.weather && (this.weather.source === 'city') === !!city;
+    if (!sameKind) this.weather = null;
+    try {
+      const place = city ? await geocode(city, this.lang) : await locateAuto(this.lang, () => api.locationGet());
+      if (seq !== this.wxSeq) return;
+      if (!place) {
+        this.weather = null;
+        this.weatherError = true;
+        return;
+      }
+      const now = await fetchWeather(place);
+      if (seq !== this.wxSeq) return;
+      this.weather = now;
+      this.weatherError = false;
+    } catch {
+      // Offline: keep the last reading if there is one.
+      if (seq === this.wxSeq) this.weatherError = !this.weather;
+    }
+  }
+
+
+  /** Switches the open "Waktunya!" pop-up to another due reminder. */
+  showAlert(a: Activity) {
+    if (this.view !== 'alert') this.rememberReturn();
+    this.queue = this.queue.filter((q) => q !== a.id);
+    this.alertId = a.id;
+    this.alertAct = a;
+    this.alertSeq++;
+    this.setView('alert');
+    this.armTransient(alertDurationMs(a));
+  }
+
+  /** Opens a file / folder / link that is still in the form (not saved yet). */
+  openDraft(f: FormFile, confirmed = false) {
+    if (f.kind === 'file' && isExecutable(f.target) && !confirmed) {
+      this.confirm({
+        title: this.t('att.execTitle'),
+        msg: this.t('att.execMsg', { name: clip(f.name ?? f.target, 40) }),
+        primary: this.t('att.open'),
+        secondary: this.t('confirm.cancel'),
+        danger: true,
+        onPrimary: () => this.openDraft(f, true),
+      });
+      return;
+    }
+    api.attachmentOpenTarget(f.kind, f.target, confirmed).catch(() => {
+      if (this.view === 'form') this.rf.note = this.t('att.openFailed');
+    });
+  }
+
+  /** Current synced lyric line (`null` when lyrics aren't available). */
+  lyricAt(offsetLines = 0): string | null {
+    const lines = this.lyricLines;
+    if (!lines.length) return null;
+    const pos = this.mediaPos(this.fine) + this.settings.lyricsOffsetMs;
+    const i = lineAt(lines, pos) + offsetLines;
+    if (i < 0) return offsetLines === 0 ? '♪ · · ·' : '';
+    if (i >= lines.length) return '';
+    return lines[i].text || '♪ · · ·';
+  }
+
+  lyricIndex(): number {
+    const lines = this.lyricLines;
+    if (!lines.length) return -1;
+    return lineAt(lines, this.mediaPos(this.fine) + this.settings.lyricsOffsetMs);
+  }
+
+  /** Lyric line for the resting notch, when enabled there. */
+  compactLyric(): string | null {
+    const s = this.settings;
+    if (!s.lyricsEnabled || !s.lyricsInNotch || !this.mediaData?.playing) return null;
+    return this.lyricAt(0);
+  }
+
+  /** Components showing synced lyrics keep a ≈5 Hz clock running. */
+  useFineClock(): () => void {
+    this.fineUsers++;
+    if (!this.fineTimer) {
+      this.fineTimer = setInterval(() => {
+        if (this.mediaData?.playing) this.fine = Date.now();
+      }, 200);
+    }
+    return () => {
+      this.fineUsers = Math.max(0, this.fineUsers - 1);
+      if (!this.fineUsers && this.fineTimer) {
+        clearInterval(this.fineTimer);
+        this.fineTimer = undefined;
+      }
+    };
+  }
+
+  /** "Lirik" button: first time asks for consent, then toggles. */
+  toggleLyrics() {
+    const s = this.settings;
+    if (s.lyricsEnabled) {
+      void this.saveNow({ lyricsEnabled: false });
+      return;
+    }
+    if (!s.lyricsConsent) {
+      this.lyricsAsk = true;
+      return;
+    }
+    void this.saveNow({ lyricsEnabled: true });
+  }
+
+  async acceptLyrics(yes: boolean) {
+    this.lyricsAsk = false;
+    if (yes) await this.saveNow({ lyricsEnabled: true, lyricsConsent: true });
+  }
+
+  nudgeLyrics(deltaMs: number) {
+    void this.saveNow({ lyricsOffsetMs: clamp(this.settings.lyricsOffsetMs + deltaMs, -10_000, 10_000) });
+  }
+
+  // ====================================================== timer
+
+  private setTimer(p: Promise<TimerView>) {
+    p.then((t) => (this.timer = t)).catch((e) => this.fail(e));
+  }
+
+  timerStart(mode: TimerMode, minutes: number | null) {
+    this.setTimer(api.timerStart(mode, minutes));
+  }
+
+  timerToggle() {
+    this.setTimer(api.timerToggle());
+  }
+
+  timerReset() {
+    this.setTimer(api.timerReset());
+  }
+
+  timerAdd(seconds: number) {
+    this.setTimer(api.timerAdd(seconds));
+  }
+
+  timerSkip() {
+    this.setTimer(api.timerSkip());
+  }
+
+  /** Time left on the timer right now. */
+  timerLeft(): number {
+    const t = this.timer;
+    if (t.running && t.endsAt) return Math.max(0, t.endsAt - this.now);
+    return t.remainingMs;
   }
 }
 

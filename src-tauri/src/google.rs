@@ -1,5 +1,7 @@
 //! Google integration (opt-in): OAuth 2.0 PKCE with a loopback redirect,
-//! read-only Calendar + Tasks polling, and calendar alerts on the island.
+//! read-only Calendar + Tasks polling (every minute, right away when a page
+//! opens or the PC wakes up), alerts that follow each event's own Google
+//! reminders, and a one-click "Join" for online meetings.
 //!
 //! Keep reminders are read through Google Tasks — the consumer Keep API is
 //! enterprise-only and Keep reminders now live in Tasks.
@@ -30,13 +32,30 @@ const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
-const EVENTS_URL: &str = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+const CALENDARS_URL: &str = "https://www.googleapis.com/calendar/v3/calendars";
+const CALENDAR_LIST_URL: &str = "https://www.googleapis.com/calendar/v3/users/me/calendarList";
 const TASKLISTS_URL: &str = "https://tasks.googleapis.com/tasks/v1/users/@me/lists";
-const SCOPES: &str = "openid email https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/tasks.readonly";
-const CRED_TARGET: &str = "Island/google-refresh-token";
+const SCOPES: &str = "openid email https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/tasks.readonly";
+const CRED_TARGET: &str = "Vizels/google-refresh-token";
 
-const SYNC_INTERVAL_SECS: u64 = 180;
+const SYNC_INTERVAL_SECS: u64 = 60;
+/// Opening a page re-syncs when the data is older than this.
+const STALE_MS: i64 = 30_000;
 const MAX_BACKOFF_SECS: u64 = 300;
+
+/// OAuth client baked in at build time (`.env`, see build.rs). Empty when absent.
+const EMBEDDED_CLIENT_ID: Option<&str> = option_env!("VIZELS_GOOGLE_CLIENT_ID");
+const EMBEDDED_CLIENT_SECRET: Option<&str> = option_env!("VIZELS_GOOGLE_CLIENT_SECRET");
+
+/// Meeting hosts that get a "Join" button (https only).
+const JOIN_HOSTS: [(&str, &str); 6] = [
+    ("meet.google.com", "meet"),
+    ("zoom.us", "zoom"),
+    ("teams.microsoft.com", "teams"),
+    ("teams.live.com", "teams"),
+    ("webex.com", "webex"),
+    ("zoomgov.com", "zoom"),
+];
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,7 +66,26 @@ pub struct CalEvent {
     pub end: i64,
     pub all_day: bool,
     pub location: Option<String>,
+    /// Event page in Google Calendar.
     pub link: Option<String>,
+    /// Online meeting (Meet / Zoom / Teams / Webex), https only.
+    pub join_url: Option<String>,
+    /// `meet` | `zoom` | `teams` | `webex`
+    pub join_kind: Option<String>,
+    pub calendar_id: String,
+    pub color: Option<String>,
+    /// Popup reminders in minutes before the start (Google settings of the event).
+    #[serde(skip)]
+    pub reminders: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarInfo {
+    pub id: String,
+    pub title: String,
+    pub color: Option<String>,
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -65,6 +103,8 @@ pub struct TaskItem {
 #[serde(rename_all = "camelCase")]
 pub struct GoogleStatus {
     pub configured: bool,
+    /// The OAuth client comes from the build (no setup needed).
+    pub embedded: bool,
     pub connected: bool,
     pub connecting: bool,
     pub email: Option<String>,
@@ -77,6 +117,7 @@ pub struct GoogleStatus {
 pub struct GoogleData {
     pub events: Vec<CalEvent>,
     pub tasks: Vec<TaskItem>,
+    pub calendars: Vec<CalendarInfo>,
 }
 
 #[derive(Default)]
@@ -90,6 +131,7 @@ pub struct GoogleState {
     pub error: Option<String>,
     pub events: Vec<CalEvent>,
     pub tasks: Vec<TaskItem>,
+    pub calendars: Vec<CalendarInfo>,
     /// Calendar activities the user dismissed (`cal:<id>`).
     pub dismissed: HashSet<String>,
     /// `<id>#<stage>` already sent as a Windows notification.
@@ -125,9 +167,65 @@ struct UserInfo {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct EventsResp {
     #[serde(default)]
     items: Vec<GEvent>,
+    #[serde(default)]
+    default_reminders: Vec<GReminder>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GReminder {
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    minutes: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GReminders {
+    #[serde(default)]
+    use_default: bool,
+    #[serde(default)]
+    overrides: Vec<GReminder>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GEntryPoint {
+    #[serde(default)]
+    entry_point_type: Option<String>,
+    #[serde(default)]
+    uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GConference {
+    #[serde(default)]
+    entry_points: Vec<GEntryPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CalendarListResp {
+    #[serde(default)]
+    items: Vec<GCalendar>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GCalendar {
+    id: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    summary_override: Option<String>,
+    #[serde(default)]
+    background_color: Option<String>,
+    #[serde(default)]
+    primary: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +246,12 @@ struct GEvent {
     hangout_link: Option<String>,
     #[serde(default)]
     html_link: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    reminders: Option<GReminders>,
+    #[serde(default)]
+    conference_data: Option<GConference>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,20 +319,34 @@ fn net_err(e: reqwest::Error) -> String {
     }
 }
 
+fn embedded_client() -> Option<(String, String)> {
+    match (EMBEDDED_CLIENT_ID, EMBEDDED_CLIENT_SECRET) {
+        (Some(id), Some(secret)) if !id.trim().is_empty() && !secret.trim().is_empty() => {
+            Some((id.trim().to_string(), secret.trim().to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Manual client from Settings (advanced) wins; otherwise the built-in one.
 fn client_credentials(app: &AppHandle) -> Result<(String, String), String> {
     let s = app.state::<AppState>().settings();
-    if !s.google_configured() {
-        return Err("missing_client".into());
+    if !s.google_client_id.is_empty() && !s.google_client_secret.is_empty() {
+        return Ok((s.google_client_id, s.google_client_secret));
     }
-    Ok((s.google_client_id, s.google_client_secret))
+    embedded_client().ok_or_else(|| "missing_client".to_string())
 }
 
 pub fn status(app: &AppHandle) -> GoogleStatus {
     let st = app.state::<AppState>();
-    let configured = st.settings().google_configured();
+    let s = st.settings();
+    let embedded = embedded_client().is_some();
+    let configured =
+        embedded || (!s.google_client_id.is_empty() && !s.google_client_secret.is_empty());
     let status = match st.google.lock() {
         Ok(g) => GoogleStatus {
             configured,
+            embedded,
             connected: g.connected,
             connecting: g.connecting,
             email: g.email.clone(),
@@ -237,6 +355,7 @@ pub fn status(app: &AppHandle) -> GoogleStatus {
         },
         Err(_) => GoogleStatus {
             configured,
+            embedded,
             connected: false,
             connecting: false,
             email: None,
@@ -267,10 +386,12 @@ pub fn data(app: &AppHandle) -> GoogleData {
             } else {
                 Vec::new()
             },
+            calendars: g.calendars.clone(),
         },
         Err(_) => GoogleData {
             events: Vec::new(),
             tasks: Vec::new(),
+            calendars: Vec::new(),
         },
     };
     data
@@ -283,8 +404,49 @@ fn emit_data(app: &AppHandle) {
 
 // ------------------------------------------------------------------ OAuth
 
+const OAUTH_PAGE: &str = include_str!("oauth_page.html");
+
+/// The page the browser shows after Google sends it back to Vizels.
+fn oauth_page(ok: bool, en: bool) -> String {
+    let (title, text, note, close) = match (ok, en) {
+        (true, false) => (
+            "Login berhasil",
+            "Kembali ke Vizels: agenda dan tugas Google-mu muncul dalam beberapa detik.",
+            "Vizels hanya membaca kalender dan tugas. Kunci aksesnya disimpan di Windows Credential Manager di PC ini, tidak dikirim ke server mana pun.",
+            "Tab ini boleh ditutup.",
+        ),
+        (true, true) => (
+            "Signed in",
+            "Head back to Vizels: your Google agenda and tasks show up in a few seconds.",
+            "Vizels only reads your calendar and tasks. The access key stays in Windows Credential Manager on this PC and is never sent to any server.",
+            "You can close this tab.",
+        ),
+        (false, false) => (
+            "Login dibatalkan",
+            "Izin tidak diberikan atau login terputus. Kembali ke Vizels lalu tekan Hubungkan untuk mencoba lagi.",
+            "Tidak ada yang tersimpan. Kamu bisa menghubungkan Google kapan saja dari Pengaturan → Kalender.",
+            "Tab ini boleh ditutup.",
+        ),
+        (false, true) => (
+            "Sign-in cancelled",
+            "Access wasn't granted or the sign-in was interrupted. Go back to Vizels and press Connect to try again.",
+            "Nothing was saved. You can connect Google any time from Settings → Calendar.",
+            "You can close this tab.",
+        ),
+    };
+    let glyph = if ok { "M7.5 13.4l3.6 3.5 7.4-7.6" } else { "M9 9l8 8M17 9l-8 8" };
+    OAUTH_PAGE
+        .replace("{{lang}}", if en { "en" } else { "id" })
+        .replace("{{state}}", if ok { "ok" } else { "fail" })
+        .replace("{{glyph}}", glyph)
+        .replace("{{title}}", title)
+        .replace("{{text}}", text)
+        .replace("{{note}}", note)
+        .replace("{{close}}", close)
+}
+
 /// Waits for Google to redirect the browser to our loopback listener.
-fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<String, String> {
+fn wait_for_code(listener: TcpListener, expected_state: &str, en: bool) -> Result<String, String> {
     listener.set_nonblocking(true).map_err(util::err)?;
     let deadline = Instant::now() + Duration::from_secs(240);
     loop {
@@ -323,11 +485,7 @@ fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<String, 
                     continue;
                 }
                 let ok = error.is_none() && state.as_deref() == Some(expected_state);
-                let body = if ok {
-                    "<!doctype html><meta charset=utf-8><title>Island</title><body style=\"font-family:Segoe UI,sans-serif;background:#000;color:#f4f4f5;display:grid;place-items:center;height:100vh;margin:0\"><div style=\"text-align:center\"><div style=\"font-size:40px\">&#10003;</div><h2>Island terhubung ke Google</h2><p style=\"color:#a1a1aa\">Island is connected. You can close this tab.</p></div></body>"
-                } else {
-                    "<!doctype html><meta charset=utf-8><title>Island</title><body style=\"font-family:Segoe UI,sans-serif;background:#000;color:#f4f4f5;display:grid;place-items:center;height:100vh;margin:0\"><div style=\"text-align:center\"><h2>Login dibatalkan / gagal</h2><p style=\"color:#a1a1aa\">Sign-in was cancelled or failed. Return to Island and try again.</p></div></body>"
-                };
+                let body = oauth_page(ok, en);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -385,7 +543,8 @@ async fn connect_inner(
         .map_err(util::err)?;
 
     let expected = state_token.clone();
-    let code = tauri::async_runtime::spawn_blocking(move || wait_for_code(listener, &expected))
+    let en = app.state::<AppState>().settings().language == "en";
+    let code = tauri::async_runtime::spawn_blocking(move || wait_for_code(listener, &expected, en))
         .await
         .map_err(util::err)??;
 
@@ -616,26 +775,145 @@ fn parse_gtime(t: &GTime) -> Option<(i64, bool)> {
     None
 }
 
-async fn fetch_events(app: &AppHandle) -> Result<Vec<CalEvent>, String> {
-    let now = Local::now();
-    let time_min = (now - chrono::Duration::hours(6)).to_rfc3339();
-    // Agenda window: from 6 h ago to the end of the 7th day ahead.
-    let end_tomorrow = util::day_start_ms(util::today() + chrono::Duration::days(8));
-    let time_max = util::local_from_ms(end_tomorrow)
-        .map(|d| d.to_rfc3339())
-        .unwrap_or_else(|| (now + chrono::Duration::days(8)).to_rfc3339());
+/// Percent-encodes one URL path segment (calendar ids contain `@` and `#`).
+fn enc_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Popup reminders (minutes before), sorted, without duplicates.
+fn popup_minutes(list: &[GReminder]) -> Vec<i64> {
+    let mut v: Vec<i64> = list
+        .iter()
+        .filter(|r| r.method.as_deref().map_or(true, |m| m == "popup"))
+        .filter_map(|r| r.minutes)
+        .filter(|m| *m > 0 && *m <= 40_320)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Meeting kind when `url` is https on a known meeting host.
+pub fn join_kind(url: &str) -> Option<&'static str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    JOIN_HOSTS
+        .iter()
+        .find(|(h, _)| host == *h || host.ends_with(&format!(".{h}")))
+        .map(|(_, k)| *k)
+}
+
+/// First meeting link in free text (location / description).
+fn find_join_url(text: &str) -> Option<String> {
+    for (i, _) in text.match_indices("https://") {
+        let tail = &text[i..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '\\')
+            })
+            .unwrap_or(tail.len());
+        let url = tail[..end].trim_end_matches(['.', ',', ';', ':', '!']);
+        if join_kind(url).is_some() {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn event_join(ev: &GEvent) -> Option<(String, &'static str)> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(h) = &ev.hangout_link {
+        candidates.push(h.clone());
+    }
+    if let Some(c) = &ev.conference_data {
+        for e in &c.entry_points {
+            if e.entry_point_type.as_deref() == Some("video") {
+                if let Some(u) = &e.uri {
+                    candidates.push(u.clone());
+                }
+            }
+        }
+    }
+    for c in candidates {
+        if let Some(k) = join_kind(&c) {
+            return Some((c, k));
+        }
+    }
+    for text in [ev.location.as_deref(), ev.description.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(u) = find_join_url(text) {
+            if let Some(k) = join_kind(&u) {
+                return Some((u, k));
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_calendars(app: &AppHandle) -> Result<Vec<CalendarInfo>, String> {
+    let resp: CalendarListResp =
+        get_json(app, CALENDAR_LIST_URL, &[("maxResults", "100")]).await?;
+    let mut out: Vec<CalendarInfo> = resp
+        .items
+        .into_iter()
+        .map(|c| CalendarInfo {
+            title: c
+                .summary_override
+                .or(c.summary)
+                .unwrap_or_else(|| c.id.clone()),
+            color: c.background_color,
+            primary: c.primary.unwrap_or(false),
+            id: c.id,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.primary
+            .cmp(&a.primary)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+    Ok(out)
+}
+
+async fn fetch_events_of(
+    app: &AppHandle,
+    calendar_id: &str,
+    color: Option<String>,
+    window: (&str, &str),
+) -> Result<Vec<CalEvent>, String> {
+    let settings = app.state::<AppState>().settings();
+    let lead = i64::from(settings.calendar_lead_minutes);
+    let url = format!("{CALENDARS_URL}/{}/events", enc_segment(calendar_id));
     let resp: EventsResp = get_json(
         app,
-        EVENTS_URL,
+        &url,
         &[
-            ("timeMin", time_min.as_str()),
-            ("timeMax", time_max.as_str()),
+            ("timeMin", window.0),
+            ("timeMax", window.1),
             ("singleEvents", "true"),
             ("orderBy", "startTime"),
             ("maxResults", "250"),
         ],
     )
     .await?;
+    let defaults = popup_minutes(&resp.default_reminders);
 
     let mut out = Vec::new();
     for ev in resp.items {
@@ -648,15 +926,92 @@ async fn fetch_events(app: &AppHandle) -> Result<Vec<CalEvent>, String> {
         ) else {
             continue;
         };
+        let reminders = if !settings.follow_google_reminders {
+            vec![lead]
+        } else {
+            match &ev.reminders {
+                // The event has its own notifications (possibly none at all).
+                Some(r) if !r.use_default => popup_minutes(&r.overrides),
+                // Calendar defaults; nothing set there → the lead from Settings.
+                _ if !defaults.is_empty() => defaults.clone(),
+                _ => vec![lead],
+            }
+        };
+        let join = event_join(&ev);
         out.push(CalEvent {
-            id: ev.id,
-            title: ev.summary.unwrap_or_else(|| "(no title)".into()),
+            title: ev.summary.clone().unwrap_or_else(|| "(no title)".into()),
             start: start.0,
             end: end.0,
             all_day: start.1,
-            location: ev.location,
-            link: ev.hangout_link.or(ev.html_link),
+            location: ev.location.clone(),
+            link: ev.html_link.clone(),
+            join_url: join.as_ref().map(|(u, _)| u.clone()),
+            join_kind: join.map(|(_, k)| k.to_string()),
+            calendar_id: calendar_id.to_string(),
+            color: color.clone(),
+            reminders,
+            id: ev.id,
         });
+    }
+    Ok(out)
+}
+
+/// Events of the selected calendars (primary when none is picked), from
+/// today's midnight to the end of the 7th day ahead.
+async fn fetch_events(app: &AppHandle, calendars: &[CalendarInfo]) -> Result<Vec<CalEvent>, String> {
+    let settings = app.state::<AppState>().settings();
+    let now = Local::now();
+    let from = util::day_start_ms(util::today());
+    let time_min = util::local_from_ms(from)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_else(|| (now - chrono::Duration::hours(12)).to_rfc3339());
+    let to = util::day_start_ms(util::today() + chrono::Duration::days(8));
+    let time_max = util::local_from_ms(to)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_else(|| (now + chrono::Duration::days(8)).to_rfc3339());
+
+    let color_of = |id: &str| {
+        calendars
+            .iter()
+            .find(|c| c.id == id || (id == "primary" && c.primary))
+            .and_then(|c| c.color.clone())
+    };
+    let mut ids: Vec<String> = settings
+        .calendar_ids
+        .iter()
+        .filter(|id| calendars.is_empty() || calendars.iter().any(|c| &c.id == *id))
+        .cloned()
+        .collect();
+    if ids.is_empty() {
+        ids.push("primary".into());
+    }
+
+    let mut out: Vec<CalEvent> = Vec::new();
+    let mut first_err: Option<String> = None;
+    let mut ok = 0usize;
+    for id in &ids {
+        match fetch_events_of(app, id, color_of(id), (&time_min, &time_max)).await {
+            Ok(list) => {
+                ok += 1;
+                for e in list {
+                    if !out.iter().any(|o| o.id == e.id) {
+                        out.push(e);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[google] calendar {id}: {e}");
+                if e == "reauth" || e == "not_connected" {
+                    return Err(e);
+                }
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if ok == 0 {
+        if let Some(e) = first_err {
+            return Err(e);
+        }
     }
     out.sort_by_key(|e| e.start);
     Ok(out)
@@ -675,7 +1030,7 @@ async fn fetch_tasks(app: &AppHandle) -> Result<Vec<TaskItem>, String> {
     for list in lists.items {
         let url = format!(
             "https://tasks.googleapis.com/tasks/v1/lists/{}/tasks",
-            list.id
+            enc_segment(&list.id)
         );
         let mut query: Vec<(&str, &str)> = vec![
             ("showCompleted", "false"),
@@ -720,8 +1075,28 @@ async fn fetch_tasks(app: &AppHandle) -> Result<Vec<TaskItem>, String> {
 
 async fn sync_once(app: &AppHandle) -> Result<(), String> {
     let settings = app.state::<AppState>().settings();
+    let calendars = if settings.calendar_enabled {
+        match fetch_calendars(app).await {
+            Ok(c) => Some(c),
+            Err(e) if e == "reauth" || e == "not_connected" => return Err(e),
+            Err(e) => {
+                // Older sign-ins lack the calendar-list scope: primary still works.
+                eprintln!("[google] calendar list: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let known = calendars.clone().unwrap_or_else(|| {
+        app.state::<AppState>()
+            .google
+            .lock()
+            .map(|g| g.calendars.clone())
+            .unwrap_or_default()
+    });
     let events = if settings.calendar_enabled {
-        Some(fetch_events(app).await?)
+        Some(fetch_events(app, &known).await?)
     } else {
         None
     };
@@ -735,6 +1110,9 @@ async fn sync_once(app: &AppHandle) -> Result<(), String> {
         if let Ok(mut g) = st.google.lock() {
             g.events = events.unwrap_or_default();
             g.tasks = tasks.unwrap_or_default();
+            if let Some(c) = calendars {
+                g.calendars = c;
+            }
             g.last_sync = Some(util::now_ms());
             g.error = None;
         };
@@ -792,7 +1170,7 @@ pub fn spawn(app: AppHandle) {
                     .is_ok()
             };
             if notified {
-                // Settings changed / manual sync: start from a clean slate.
+                // Settings changed / manual sync / wake-up: start from a clean slate.
                 if let Ok(mut g) = app.state::<AppState>().google.lock() {
                     g.backoff = 0;
                 };
@@ -801,89 +1179,162 @@ pub fn spawn(app: AppHandle) {
     });
 
     tauri::async_runtime::spawn(async move {
+        let mut last = util::now_ms();
         loop {
             check_calendar_alerts(&app);
             tokio::time::sleep(Duration::from_secs(10)).await;
+            let now = util::now_ms();
+            if now - last > 45_000 {
+                // The PC slept (or the clock jumped): refresh right away.
+                app.state::<AppState>().google_wake.notify_one();
+            }
+            last = now;
         }
     });
 }
 
-pub fn sync_now(app: &AppHandle) {
-    app.state::<AppState>().google_wake.notify_one();
+/// Manual sync (`force`) or "refresh if older than 30 s" when a page opens.
+pub fn sync_now(app: &AppHandle, force: bool) {
+    let st = app.state::<AppState>();
+    if !force {
+        let fresh = st
+            .google
+            .lock()
+            .ok()
+            .and_then(|g| g.last_sync)
+            .map_or(false, |t| util::now_ms() - t < STALE_MS);
+        if fresh {
+            return;
+        }
+    }
+    st.google_wake.notify_one();
 }
 
-/// Turns cached events into island activities: `soon` (lead time) then `start`.
+fn starts_in_text(en: bool, ms: i64) -> String {
+    let mins = ((ms + 59_999) / 60_000).max(1);
+    match (mins >= 60, en) {
+        (true, true) => format!("Starts in {} h", (mins + 30) / 60),
+        (true, false) => format!("Mulai {} jam lagi", (mins + 30) / 60),
+        (false, true) => format!("Starts in {mins} min"),
+        (false, false) => format!("Mulai {mins} menit lagi"),
+    }
+}
+
+/// Turns cached events into notch activities. Each event pops up at its own
+/// Google reminders (or the lead from Settings) and when it starts; events
+/// with a meeting link offer "Join" from a few minutes before until they end.
 fn check_calendar_alerts(app: &AppHandle) {
     let st = app.state::<AppState>();
-    let settings = st.settings();
+    let s = st.settings();
     let now = util::now_ms();
-    let lead_ms = i64::from(settings.calendar_lead_minutes) * 60_000;
+    let join_lead = i64::from(s.join_lead_minutes) * 60_000;
     let (events, dismissed) = match st.google.lock() {
         Ok(g) if g.connected => (g.events.clone(), g.dismissed.clone()),
         _ => (Vec::new(), HashSet::new()),
     };
-    let quiet_island = st
-        .island
+    let quiet = st
+        .notch
         .lock()
-        .map(|i| i.ghost || !i.visible)
+        .map(|n| !n.visible)
         .unwrap_or(false);
 
     let mut active: HashSet<String> = HashSet::new();
-    let mut to_notify: Vec<(String, String, String)> = Vec::new();
-    if settings.calendar_enabled {
+    let mut to_notify: Vec<(String, String, i64)> = Vec::new();
+    if s.calendar_enabled {
         for ev in events.iter().filter(|e| !e.all_day) {
-            let show_until = (ev.start + 5 * 60_000).min(ev.end.max(ev.start + 60_000));
-            if now < ev.start - lead_ms || now >= show_until {
-                continue;
-            }
             let id = format!("cal:{}", ev.id);
             if dismissed.contains(&id) {
                 continue;
             }
-            let stage = if now >= ev.start { "start" } else { "soon" };
-            let mut a = Activity::new(&id, "calendar", stage, &ev.title);
+            let max_lead = ev.reminders.iter().copied().max().unwrap_or(0) * 60_000;
+            let join = s.join_button && ev.join_url.is_some();
+            let mut from = ev.start - max_lead;
+            if join {
+                from = from.min(ev.start - join_lead);
+            }
+            let until = if join {
+                ev.end.max(ev.start + 60_000)
+            } else {
+                (ev.start + 5 * 60_000).min(ev.end.max(ev.start + 60_000))
+            };
+            if now < from || now >= until {
+                continue;
+            }
+            let started = now >= ev.start;
+            // The latest reminder point that has passed (e.g. `r10`), or `start`.
+            let stage = if started {
+                "start".to_string()
+            } else {
+                ev.reminders
+                    .iter()
+                    .copied()
+                    .filter(|m| now >= ev.start - m * 60_000)
+                    .min()
+                    .map(|m| format!("r{m}"))
+                    .unwrap_or_else(|| "join".to_string())
+            };
+            let can_join = join && now >= ev.start - join_lead;
+            let popup = stage != "join";
+
+            let mut a = Activity::new(
+                &id,
+                "calendar",
+                if started { "start" } else { "soon" },
+                &ev.title,
+            );
             a.slot = "primary".into();
             a.priority = 90;
-            a.popup = true;
-            a.popup_key = stage.to_string();
+            a.popup = popup;
+            a.popup_key = stage.clone();
             a.starts_at = Some(ev.start);
             a.ends_at = Some(ev.end);
             a.subtitle = ev.location.clone();
-            a.actions = if ev.link.is_some() {
-                vec!["open".into(), "dismiss".into()]
-            } else {
-                vec!["dismiss".into()]
-            };
-            a.data = json!({ "eventId": ev.id, "link": ev.link, "location": ev.location });
+            let mut actions: Vec<String> = Vec::new();
+            if can_join {
+                actions.push("join".into());
+            }
+            if ev.link.is_some() {
+                actions.push("open".into());
+            }
+            actions.push("dismiss".into());
+            a.actions = actions;
+            a.data = json!({
+                "eventId": ev.id,
+                "link": ev.link,
+                "location": ev.location,
+                "joinUrl": if join { ev.join_url.clone() } else { None },
+                "joinKind": ev.join_kind,
+                "color": ev.color,
+                "stage": stage,
+            });
             st.bus.upsert(a);
-            if quiet_island {
-                to_notify.push((
-                    format!("{}#{stage}", ev.id),
-                    ev.title.clone(),
-                    stage.to_string(),
-                ));
+            if quiet && popup {
+                to_notify.push((format!("{}#{stage}", ev.id), ev.title.clone(), ev.start - now));
             }
             active.insert(id);
         }
     }
 
     if !to_notify.is_empty() {
-        let fresh: Vec<(String, String, String)> = match st.google.lock() {
+        let fresh: Vec<(String, String, i64)> = match st.google.lock() {
             Ok(mut g) => to_notify
                 .into_iter()
                 .filter(|(key, _, _)| g.notified.insert(key.clone()))
                 .collect(),
             Err(_) => Vec::new(),
         };
-        let en = settings.language == "en";
-        for (_, title, stage) in fresh {
-            let body = match (stage.as_str(), en) {
-                ("start", true) => "Starting now",
-                ("start", false) => "Dimulai sekarang",
-                (_, true) => "Starting soon",
-                (_, false) => "Segera dimulai",
+        let en = s.language == "en";
+        for (_, title, left) in fresh {
+            let body = if left <= 0 {
+                if en {
+                    "Starting now".to_string()
+                } else {
+                    "Dimulai sekarang".to_string()
+                }
+            } else {
+                starts_in_text(en, left)
             };
-            windows_notify(app, &title, body);
+            windows_notify(app, &title, &body);
         }
     }
 
@@ -903,21 +1354,36 @@ pub fn dismiss(app: &AppHandle, id: &str) {
     st.bus.remove(id);
 }
 
-/// Opens the meeting / event link of a calendar activity.
-pub fn open_event(app: &AppHandle, id: &str) -> Result<(), String> {
-    let st = app.state::<AppState>();
-    let link = st.bus.get(id).and_then(|a| {
+fn activity_str(app: &AppHandle, id: &str, key: &str) -> Option<String> {
+    app.state::<AppState>().bus.get(id).and_then(|a| {
         a.data
-            .get("link")
+            .get(key)
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-    });
-    if let Some(link) = link {
+    })
+}
+
+/// Opens the event page in Google Calendar.
+pub fn open_event(app: &AppHandle, id: &str) -> Result<(), String> {
+    if let Some(link) = activity_str(app, id, "link") {
         if link.starts_with("https://") {
             app.opener()
                 .open_url(link, None::<&str>)
                 .map_err(util::err)?;
         }
     }
+    Ok(())
+}
+
+/// "Join": opens the meeting and hides the activity (it won't nag again).
+pub fn join(app: &AppHandle, id: &str) -> Result<(), String> {
+    if let Some(url) = activity_str(app, id, "joinUrl") {
+        if join_kind(&url).is_some() {
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(util::err)?;
+        }
+    }
+    dismiss(app, id);
     Ok(())
 }

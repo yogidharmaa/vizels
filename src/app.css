@@ -1,4 +1,4 @@
-/* Island design tokens (V.3 palette) and shared building blocks. */
+/* Vizels design tokens (palette from V.3) and shared building blocks. */
 :root {
   --isl: #000000;
   --isl-edge: #26262b;
@@ -334,4 +334,48 @@ img {
   100% {
     box-shadow: 0 0 0 7px rgba(250, 204, 21, 0);
   }
+}
+
+/* ---------------------------------------------------------------- pages */
+
+/* Dot-scroll page: header + content; long lists scroll inside (notch ≤ 420 px). */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 0 1 auto;
+  min-height: 0;
+  /* Room for the rounded corners: nothing should touch or get clipped by them. */
+  padding: 16px 22px 8px;
+}
+.ph {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: none;
+  min-height: 30px;
+}
+.pt {
+  font: 600 13px/1 var(--font);
+  color: var(--txt2);
+  white-space: nowrap;
+}
+.empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 12px 0 8px;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* Reduce motion (Settings → Look). */
+.calm *,
+.calm *::before,
+.calm *::after {
+  animation-duration: 0.001s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.06s !important;
 }

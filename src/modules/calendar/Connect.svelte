@@ -1,27 +1,37 @@
 <script lang="ts">
-  // Shown while Google isn't connected yet.
+  // Shown while Google isn't connected: the official "Continue with Google" button.
   import { store, t } from '../../lib/state.svelte';
   import { googleErrorText } from '../../lib/i18n';
+  import GoogleButton from '../../ui/GoogleButton.svelte';
   import Icon from '../../ui/Icon.svelte';
 </script>
 
-<div class="empty">
-  <div class="t-body-b head"><Icon name="google" size={14} stroke={2.4} />{t('cal.notConnected')}</div>
-  <div class="t-small">
+<div class="cn">
+  <div class="t-body-b">{t('cal.notConnected')}</div>
+  <div class="t-small msg">
     {store.google.error ? googleErrorText(store.lang, store.google.error) : t('cal.connectHint')}
   </div>
-  <button type="button" class="btn" onclick={() => store.enterSettings()}>
-    <Icon name="gear" size={13} />{t('cal.openSettings')}
-  </button>
+  {#if store.google.configured}
+    <GoogleButton busy={store.google.connecting} onclick={() => store.connectGoogle()} />
+  {:else}
+    <button type="button" class="btn" onclick={() => store.enterSettings('calendar')}>
+      <Icon name="gear" size={13} />{t('cal.openSettings')}
+    </button>
+  {/if}
 </div>
 
 <style>
-  .head {
-    display: inline-flex;
+  .cn {
+    display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
+    padding: 10px 0 8px;
+    text-align: center;
   }
-  .btn {
-    margin-top: 6px;
+  .msg {
+    max-width: 320px;
+    color: var(--txt2);
+    margin-bottom: 4px;
   }
 </style>

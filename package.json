@@ -1,8 +1,8 @@
 {
-  "name": "island",
+  "name": "vizels",
   "private": true,
-  "version": "4.0.0",
-  "description": "Island — Dynamic-Island style desktop widget (NetSpeed Monitor V.4) by YogiDharma",
+  "version": "1.0.5",
+  "description": "Vizels — notch widget for Windows: reminders, calendar, media, focus timer and network speed. By YogiDharma",
   "type": "module",
   "scripts": {
     "dev": "vite",

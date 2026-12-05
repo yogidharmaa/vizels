@@ -47,7 +47,7 @@ const IGNORED_PROCESSES: &[&str] = &[
     "services",
     "csrss",
     "wininit",
-    "island",
+    "vizels",
 ];
 
 pub struct SpeedShared {
@@ -188,7 +188,7 @@ fn physical_delta(networks: &Networks) -> (u64, u64) {
 
 pub fn spawn(app: AppHandle) {
     let _ = std::thread::Builder::new()
-        .name("island-speed".into())
+        .name("vizels-speed".into())
         .spawn(move || run(app));
 }
 
@@ -609,7 +609,7 @@ pub fn import_v3(app: &AppHandle, path: &std::path::Path) -> Result<u32, String>
     Ok(count)
 }
 
-/// Copies the V.3 alert / island preferences on the very first run.
+/// Copies the V.3 alert / placement preferences on the very first run.
 pub fn import_v3_settings(path: &std::path::Path, base: &Settings) -> Option<Settings> {
     let text = std::fs::read_to_string(path).ok()?;
     let root: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -619,7 +619,9 @@ pub fn import_v3_settings(path: &std::path::Path, base: &Settings) -> Option<Set
     out.alert_pulse = flag("alert_enabled", out.alert_pulse);
     out.alert_popup = flag("alert_pop", out.alert_popup);
     out.hover_expand = flag("hover_expand", out.hover_expand);
-    out.dock_top = flag("dock_top", out.dock_top);
+    if !flag("dock_top", true) {
+        out.position = "free".into();
+    }
     out.splash_enabled = flag("splash_enabled", out.splash_enabled);
     if let Some(v) = s.get("down_warn_val").and_then(|v| v.as_f64()) {
         out.down_warn_val = v;

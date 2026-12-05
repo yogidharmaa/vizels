@@ -1,5 +1,6 @@
 //! Local reminders: storage helpers + a 1-second scheduler that turns due
-//! reminders into island activities (and Windows notifications).
+//! reminders into notch activities (and Windows notifications). Attachments
+//! are references kept in `reminder_attachments` (see attachments.rs).
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -10,14 +11,15 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::activity::{windows_notify, Activity};
+use crate::attachments::{self, Attachment, AttachmentDraft};
 use crate::state::AppState;
 use crate::{db, util};
 
 pub const REPEATS: [&str; 4] = ["none", "daily", "weekly", "weekdays"];
 
-/// An upcoming reminder takes over the compact island this long before it is due.
+/// An upcoming reminder peeks into the resting notch from this long before it is due.
 const NEXT_LEAD_MS: i64 = 15 * 60_000;
-/// One-time reminders overdue for longer than this stay in the list but leave the island.
+/// One-time reminders overdue for longer than this stay in the list but leave the notch.
 const STALE_MS: i64 = 12 * 3_600_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +33,7 @@ pub struct Reminder {
     pub fired_at: Option<i64>,
     pub snoozed_until: Option<i64>,
     pub created_at: i64,
+    pub attachments: Vec<Attachment>,
 }
 
 impl Reminder {
@@ -84,7 +87,7 @@ fn due_activity(r: &Reminder, eff: i64) -> Activity {
     a.popup_key = eff.to_string();
     a.starts_at = Some(eff);
     a.actions = vec!["snooze".into(), "done".into()];
-    a.data = json!({ "reminderId": r.id, "repeat": r.repeat });
+    a.data = json!({ "reminderId": r.id, "repeat": r.repeat, "attachments": r.attachments });
     a
 }
 
@@ -97,6 +100,23 @@ fn next_activity(r: &Reminder) -> Activity {
     a
 }
 
+/// Active reminders with their attachments (missing files re-found by ID when possible).
+fn load_active(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Reminder>> {
+    let mut list = db::reminders_active(conn)?;
+    if list.is_empty() {
+        return Ok(list);
+    }
+    let rows = db::attachments_all(conn)?;
+    for r in &mut list {
+        r.attachments = rows
+            .iter()
+            .filter(|a| a.reminder_id == r.id)
+            .map(|a| attachments::resolve(conn, a))
+            .collect();
+    }
+    Ok(list)
+}
+
 fn tick(app: &AppHandle) {
     let st = app.state::<AppState>();
     let now = util::now_ms();
@@ -104,6 +124,18 @@ fn tick(app: &AppHandle) {
     let list = match st.db.lock() {
         Ok(conn) => db::reminders_active(&conn).unwrap_or_default(),
         Err(_) => return,
+    };
+    // Attachments are only needed for reminders that are (about to be) shown.
+    let with_files = |r: &Reminder| -> Reminder {
+        let mut r = r.clone();
+        if let Ok(conn) = st.db.lock() {
+            r.attachments = db::attachments_for(&conn, r.id)
+                .unwrap_or_default()
+                .iter()
+                .map(|a| attachments::resolve(&conn, a))
+                .collect();
+        }
+        r
     };
 
     let mut showing: HashSet<String> = HashSet::new();
@@ -124,7 +156,10 @@ fn tick(app: &AppHandle) {
                 continue;
             }
             let id = format!("reminder:{}", r.id);
-            st.bus.upsert(due_activity(r, eff));
+            let known = st.bus.get(&id).map_or(false, |a| a.popup_key == eff.to_string());
+            if !known {
+                st.bus.upsert(due_activity(&with_files(r), eff));
+            }
             showing.insert(id);
             if r.fired_at.map_or(true, |f| f < eff) {
                 to_fire.push(r.clone());
@@ -151,16 +186,16 @@ fn tick(app: &AppHandle) {
             .read()
             .map(|s| (s.reminder_windows_notify, s.language.clone()))
             .unwrap_or((true, "id".into()));
-        let quiet_island = st
-            .island
+        let quiet = st
+            .notch
             .lock()
-            .map(|i| i.ghost || !i.visible)
+            .map(|i| !i.visible)
             .unwrap_or(false);
-        if notify_pref || quiet_island {
+        if notify_pref || quiet {
             let body = if lang == "en" {
-                "Reminder · Island"
+                "Reminder · Vizels"
             } else {
-                "Pengingat · Island"
+                "Pengingat · Vizels"
             };
             for r in &to_fire {
                 windows_notify(app, &r.title, body);
@@ -210,10 +245,16 @@ fn check_repeat(repeat: &str) -> Result<(), String> {
 pub fn list(app: &AppHandle) -> Result<Vec<Reminder>, String> {
     let st = app.state::<AppState>();
     let conn = st.db.lock().map_err(util::err)?;
-    db::reminders_active(&conn).map_err(util::err)
+    load_active(&conn).map_err(util::err)
 }
 
-pub fn add(app: &AppHandle, title: &str, due_at: i64, repeat: &str) -> Result<Reminder, String> {
+pub fn add(
+    app: &AppHandle,
+    title: &str,
+    due_at: i64,
+    repeat: &str,
+    files: &[AttachmentDraft],
+) -> Result<Reminder, String> {
     let title = clean_title(title)?;
     check_repeat(repeat)?;
     let now = util::now_ms();
@@ -221,9 +262,19 @@ pub fn add(app: &AppHandle, title: &str, due_at: i64, repeat: &str) -> Result<Re
     let created = {
         let conn = st.db.lock().map_err(util::err)?;
         let id = db::reminder_insert(&conn, &title, due_at, repeat, now).map_err(util::err)?;
-        db::reminder_get(&conn, id)
+        if let Err(e) = attachments::save_for(&conn, id, files) {
+            let _ = db::reminder_delete(&conn, id);
+            return Err(e);
+        }
+        let mut r = db::reminder_get(&conn, id)
             .map_err(util::err)?
-            .ok_or_else(|| "insert_failed".to_string())?
+            .ok_or_else(|| "insert_failed".to_string())?;
+        r.attachments = db::attachments_for(&conn, id)
+            .map_err(util::err)?
+            .iter()
+            .map(|a| attachments::resolve(&conn, a))
+            .collect();
+        r
     };
     changed(app);
     Ok(created)
@@ -235,12 +286,14 @@ pub fn update(
     title: &str,
     due_at: i64,
     repeat: &str,
+    files: &[AttachmentDraft],
 ) -> Result<(), String> {
     let title = clean_title(title)?;
     check_repeat(repeat)?;
     let st = app.state::<AppState>();
     {
         let conn = st.db.lock().map_err(util::err)?;
+        attachments::save_for(&conn, id, files)?;
         db::reminder_update(&conn, id, &title, due_at, repeat).map_err(util::err)?;
     }
     st.bus.remove(&format!("reminder:{id}"));

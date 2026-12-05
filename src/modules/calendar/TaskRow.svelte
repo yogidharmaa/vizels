@@ -30,8 +30,8 @@
     display: flex;
     align-items: center;
     gap: 9px;
-    height: 36px;
-    padding: 0 8px 0 4px;
+    height: 38px;
+    padding: 0 8px 0 2px;
   }
   .ic {
     display: grid;

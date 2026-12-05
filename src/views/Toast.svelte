@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Short confirmation in the island (V.3 toast): icon disc, title, subtitle.
+  // Short confirmation in the notch. Resting the cursor on it opens its page (J2).
   import { store } from '../lib/state.svelte';
   import Icon from '../ui/Icon.svelte';
 
@@ -16,17 +16,18 @@
 <div class="toast">
   <span class="disc" style:--halo={colors.halo} style:--core={colors.core}>
     {#if d.kind === 'success'}
-      <span class="draw"><Icon name="check" size={16} stroke={2.6} /></span>
+      <span class="draw"><Icon name="check" size={15} stroke={2.6} /></span>
     {:else if d.kind === 'info'}
-      <Icon name="eye" size={15} stroke={2.2} />
+      <Icon name="eye" size={14} stroke={2.2} />
     {:else}
-      <Icon name="warn" size={16} stroke={2.6} />
+      <Icon name="warn" size={15} stroke={2.6} />
     {/if}
   </span>
   <div class="txt">
     <div class="t-body-b ellipsis">{d.title}</div>
     {#if d.sub}<div class="t-small ellipsis">{d.sub}</div>{/if}
   </div>
+  {#if d.page}<span class="go"><Icon name="chevron" size={12} stroke={2.4} /></span>{/if}
 </div>
 
 <style>
@@ -35,12 +36,20 @@
     inset: 0;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 0 22px 0 13px;
+    gap: 11px;
+    padding: 0 16px 0 9px;
+  }
+  .toast .disc {
+    width: 34px;
+    height: 34px;
   }
   .txt {
     min-width: 0;
     flex: 1;
+  }
+  .go {
+    flex: none;
+    color: var(--dim);
   }
   .draw :global(path) {
     stroke-dasharray: 22;

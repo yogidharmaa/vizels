@@ -9,44 +9,60 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::activity::Activity;
+use crate::attachments::{self, Attachment, AttachmentDraft};
 use crate::google::{self, GoogleData, GoogleStatus};
-use crate::island::{self, HitRect, IslandInfo};
+use crate::lyrics::{self, LyricsPayload};
+use crate::media::{self, MediaArt};
+use crate::notch::{self, HitRect, NotchInfo};
 use crate::reminders::{self, Reminder};
 use crate::settings::Settings;
 use crate::speed::{self, SpeedSnapshot, UsageReport};
 use crate::state::AppState;
-use crate::{db, media, util};
+use crate::timer::{self, TimerView};
+use crate::{db, updater, util, win};
 
-// ------------------------------------------------------------------ island
+/// File dialogs are owned by the notch: it is always on top, so an unowned
+/// dialog could open underneath it.
+fn file_dialog(app: &AppHandle) -> tauri_plugin_dialog::FileDialogBuilder<tauri::Wry> {
+    let builder = app.dialog().file();
+    match app.get_webview_window(notch::LABEL) {
+        Some(window) => builder.set_parent(&window),
+        None => builder,
+    }
+}
+
+// ------------------------------------------------------------------ notch
 
 #[tauri::command]
-pub fn island_set_hit_rects(app: AppHandle, rects: Vec<HitRect>) {
-    island::set_hit_rects(&app, rects);
+pub fn notch_set_hit_rects(app: AppHandle, rects: Vec<HitRect>, passive: bool) {
+    notch::set_hit_rects(&app, rects, passive);
 }
 
 #[tauri::command]
-pub fn island_start_drag(app: AppHandle) -> Result<(), String> {
-    island::start_drag(&app)
+pub fn notch_start_drag(app: AppHandle) -> Result<(), String> {
+    notch::start_drag(&app)
 }
 
 #[tauri::command]
-pub fn island_info(app: AppHandle) -> IslandInfo {
-    island::info(&app)
+pub fn notch_info(app: AppHandle) -> NotchInfo {
+    notch::info(&app)
+}
+
+/// The Settings shortcut recorder releases the global shortcuts while it
+/// listens, so the keys reach the window (and nothing fires meanwhile).
+#[tauri::command]
+pub fn shortcuts_pause(app: AppHandle, paused: bool) {
+    notch::pause_shortcuts(&app, paused);
 }
 
 #[tauri::command]
-pub fn island_set_ghost(app: AppHandle, on: bool) {
-    island::set_ghost(&app, on);
+pub fn notch_focus(app: AppHandle) {
+    notch::focus(&app);
 }
 
 #[tauri::command]
-pub fn island_focus(app: AppHandle) {
-    island::focus(&app);
-}
-
-#[tauri::command]
-pub fn island_hide(app: AppHandle) {
-    island::hide(&app);
+pub fn notch_hide(app: AppHandle) {
+    notch::hide(&app);
 }
 
 #[tauri::command]
@@ -56,7 +72,9 @@ pub fn app_quit(app: AppHandle) {
 
 #[tauri::command]
 pub fn open_url(app: AppHandle, url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    /// Windows Settings pages the UI may open (nothing else outside the web).
+    const SETTINGS_PAGES: [&str; 1] = ["ms-settings:privacy-location"];
+    if !(url.starts_with("https://") || url.starts_with("http://") || SETTINGS_PAGES.contains(&url.as_str())) {
         return Err("bad_url".into());
     }
     app.opener().open_url(url, None::<&str>).map_err(util::err)
@@ -97,16 +115,22 @@ pub fn settings_save(
             eprintln!("[autostart] {e}");
         }
     }
-    if new.dock_top != old.dock_top {
-        if !new.dock_top {
-            island::remember_current_position(&app);
+    if new.position != old.position {
+        if new.position == "free" {
+            notch::remember_current_position(&app);
         }
-        island::reposition(&app);
+        notch::reposition(&app);
+    }
+    if new.shortcut_quick != old.shortcut_quick {
+        notch::apply_shortcuts(&app);
     }
     let google_changed = new.google_client_id != old.google_client_id
         || new.google_client_secret != old.google_client_secret
         || new.calendar_enabled != old.calendar_enabled
-        || new.tasks_enabled != old.tasks_enabled;
+        || new.tasks_enabled != old.tasks_enabled
+        || new.calendar_ids != old.calendar_ids
+        || new.follow_google_reminders != old.follow_google_reminders
+        || new.calendar_lead_minutes != old.calendar_lead_minutes;
     if google_changed {
         state.google_wake.notify_one();
     }
@@ -115,6 +139,14 @@ pub fn settings_save(
     }
     if !new.media_enabled {
         state.bus.remove("media");
+    }
+    let lyrics_changed = new.lyrics_enabled != old.lyrics_enabled
+        || new.lyrics_consent != old.lyrics_consent
+        || new.lyrics_source != old.lyrics_source
+        || new.lyrics_folder != old.lyrics_folder
+        || new.media_enabled != old.media_enabled;
+    if lyrics_changed {
+        lyrics::refresh(&app);
     }
     let _ = app.emit("settings:changed", &new);
     google::emit_status(&app);
@@ -150,9 +182,7 @@ pub async fn export_report_png(
         .map(|(_, b)| b.to_string())
         .ok_or_else(|| "bad_data".to_string())?;
     let bytes = STANDARD.decode(b64.as_bytes()).map_err(util::err)?;
-    let picked = app
-        .dialog()
-        .file()
+    let picked = file_dialog(&app)
         .add_filter("PNG Image", &["png"])
         .set_file_name(file_name)
         .blocking_save_file();
@@ -168,9 +198,7 @@ pub async fn export_report_png(
 /// Lets the user pick a `netspeed_stats.json` from NetSpeed Monitor V.2/V.3.
 #[tauri::command]
 pub async fn import_v3_history(app: AppHandle) -> Result<Option<u32>, String> {
-    let picked = app
-        .dialog()
-        .file()
+    let picked = file_dialog(&app)
         .add_filter("NetSpeed Monitor JSON", &["json"])
         .blocking_pick_file();
     let Some(file) = picked else { return Ok(None) };
@@ -197,6 +225,7 @@ pub async fn activity_action(app: AppHandle, id: String, action: String) -> Resu
     }
     if id.starts_with("cal:") {
         return match action.as_str() {
+            "join" => google::join(&app, &id),
             "open" => google::open_event(&app, &id),
             _ => {
                 google::dismiss(&app, &id);
@@ -204,9 +233,13 @@ pub async fn activity_action(app: AppHandle, id: String, action: String) -> Resu
             }
         };
     }
+    if id.starts_with("timer:") {
+        return timer::action(&app, &id, &action);
+    }
     if id == "media" {
         let act = action.clone();
-        return tauri::async_runtime::spawn_blocking(move || media::control(&act))
+        let handle = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || media::control(&handle, &act, None))
             .await
             .map_err(util::err)?;
     }
@@ -228,8 +261,9 @@ pub fn reminder_add(
     title: String,
     due_at: i64,
     repeat: String,
+    attachments: Vec<AttachmentDraft>,
 ) -> Result<Reminder, String> {
-    reminders::add(&app, &title, due_at, &repeat)
+    reminders::add(&app, &title, due_at, &repeat, &attachments)
 }
 
 #[tauri::command]
@@ -239,8 +273,9 @@ pub fn reminder_update(
     title: String,
     due_at: i64,
     repeat: String,
+    attachments: Vec<AttachmentDraft>,
 ) -> Result<(), String> {
-    reminders::update(&app, id, &title, due_at, &repeat)
+    reminders::update(&app, id, &title, due_at, &repeat, &attachments)
 }
 
 #[tauri::command]
@@ -256,6 +291,107 @@ pub fn reminder_complete(app: AppHandle, id: i64) -> Result<(), String> {
 #[tauri::command]
 pub fn reminder_snooze(app: AppHandle, id: i64, minutes: Option<u32>) -> Result<(), String> {
     reminders::snooze(&app, id, minutes)
+}
+
+// ------------------------------------------------------------------ attachments
+
+/// Name / size / kind of dropped paths, for the form preview.
+#[tauri::command]
+pub fn attachment_inspect(paths: Vec<String>) -> Vec<AttachmentDraft> {
+    attachments::inspect(paths)
+}
+
+/// Native picker: `file` (several) or `folder`.
+#[tauri::command]
+pub async fn attachment_pick(app: AppHandle, kind: String) -> Result<Vec<AttachmentDraft>, String> {
+    let dialog = file_dialog(&app);
+    let paths: Vec<String> = if kind == "folder" {
+        match dialog.blocking_pick_folder() {
+            Some(p) => vec![p.into_path().map_err(util::err)?.display().to_string()],
+            None => Vec::new(),
+        }
+    } else {
+        match dialog.blocking_pick_files() {
+            Some(list) => {
+                let mut out = Vec::new();
+                for p in list {
+                    out.push(p.into_path().map_err(util::err)?.display().to_string());
+                }
+                out
+            }
+            None => Vec::new(),
+        }
+    };
+    Ok(attachments::inspect(paths))
+}
+
+#[tauri::command]
+pub fn attachment_open(app: AppHandle, id: i64, confirmed: bool) -> Result<(), String> {
+    attachments::open(&app, id, confirmed)
+}
+
+/// Looks for a newer Vizels on GitHub Releases (`None` = up to date).
+#[tauri::command]
+pub async fn update_check(app: AppHandle) -> Result<Option<updater::UpdateInfo>, String> {
+    updater::check(&app).await
+}
+
+/// Downloads and installs the update; Vizels closes and reopens itself.
+#[tauri::command]
+pub async fn update_install(app: AppHandle) -> Result<(), String> {
+    updater::install(&app).await
+}
+
+/// Windows location (for the weather), or an error so the UI falls back to
+/// an IP-based guess.
+#[tauri::command]
+pub async fn location_get() -> Result<(f64, f64), String> {
+    tauri::async_runtime::spawn_blocking(win::locate)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Opens an attachment that is still in the reminder form (not saved yet).
+#[tauri::command]
+pub fn attachment_open_target(
+    app: AppHandle,
+    kind: String,
+    target: String,
+    confirmed: bool,
+) -> Result<(), String> {
+    attachments::open_target(&app, &kind, &target, confirmed)
+}
+
+#[tauri::command]
+pub fn attachment_reveal(app: AppHandle, id: i64) -> Result<(), String> {
+    attachments::reveal(&app, id)
+}
+
+/// "Find again": the user picks the new location of a missing file / folder.
+#[tauri::command]
+pub async fn attachment_relink(
+    app: AppHandle,
+    id: i64,
+    kind: String,
+) -> Result<Option<Attachment>, String> {
+    let dialog = file_dialog(&app);
+    let picked = if kind == "folder" {
+        dialog.blocking_pick_folder()
+    } else {
+        dialog.blocking_pick_file()
+    };
+    let Some(file) = picked else { return Ok(None) };
+    let path = file.into_path().map_err(util::err)?.display().to_string();
+    let updated = attachments::relink(&app, id, &path)?;
+    let _ = app.emit("reminders:changed", ());
+    Ok(Some(updated))
+}
+
+#[tauri::command]
+pub fn attachment_remove(app: AppHandle, id: i64) -> Result<(), String> {
+    attachments::remove(&app, id)?;
+    let _ = app.emit("reminders:changed", ());
+    Ok(())
 }
 
 // ------------------------------------------------------------------ google
@@ -281,15 +417,61 @@ pub async fn google_disconnect(app: AppHandle) -> Result<GoogleStatus, String> {
 }
 
 #[tauri::command]
-pub fn google_sync_now(app: AppHandle) {
-    google::sync_now(&app);
+pub fn google_sync_now(app: AppHandle, force: bool) {
+    google::sync_now(&app, force);
 }
 
-// ------------------------------------------------------------------ media
+// ------------------------------------------------------------------ media & lyrics
 
 #[tauri::command]
-pub async fn media_control(action: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || media::control(&action))
+pub async fn media_control(
+    app: AppHandle,
+    action: String,
+    value: Option<f64>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || media::control(&app, &action, value))
         .await
         .map_err(util::err)?
+}
+
+#[tauri::command]
+pub fn media_art(app: AppHandle) -> MediaArt {
+    media::art(&app)
+}
+
+#[tauri::command]
+pub fn lyrics_get(app: AppHandle) -> LyricsPayload {
+    lyrics::current(&app)
+}
+
+// ------------------------------------------------------------------ timer
+
+#[tauri::command]
+pub fn timer_get(app: AppHandle) -> TimerView {
+    timer::get(&app)
+}
+
+#[tauri::command]
+pub fn timer_start(app: AppHandle, mode: String, minutes: Option<f64>) -> Result<TimerView, String> {
+    timer::start(&app, &mode, minutes)
+}
+
+#[tauri::command]
+pub fn timer_toggle(app: AppHandle) -> Result<TimerView, String> {
+    timer::toggle(&app)
+}
+
+#[tauri::command]
+pub fn timer_reset(app: AppHandle) -> Result<TimerView, String> {
+    timer::reset(&app)
+}
+
+#[tauri::command]
+pub fn timer_add(app: AppHandle, seconds: i64) -> Result<TimerView, String> {
+    timer::add(&app, seconds)
+}
+
+#[tauri::command]
+pub fn timer_skip(app: AppHandle) -> Result<TimerView, String> {
+    timer::skip(&app)
 }

@@ -1,0 +1,96 @@
+# Builds the Windows installer on GitHub and publishes it as a release.
+# Vizels finds it through latest.json and updates itself (Pengaturan → Umum → Pembaruan).
+#
+# Start a release: bump the version (package.json, src-tauri/tauri.conf.json,
+# src-tauri/Cargo.toml), commit, then push a tag with the same version:
+#   git tag v1.0.6
+#   git push origin v1.0.6
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   TAURI_SIGNING_PRIVATE_KEY           content of the private key (scripts/setup-updater.ps1)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
+#   VIZELS_GOOGLE_CLIENT_ID             optional: built-in Google sign-in
+#   VIZELS_GOOGLE_CLIENT_SECRET         optional: built-in Google sign-in
+
+name: Rilis Vizels
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag harus sama dengan versi aplikasi
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:TAG -ne "v$version") {
+            Write-Error "Tag $env:TAG tidak sama dengan versi v$version di tauri.conf.json"
+            exit 1
+          }
+
+      - name: Kunci updater harus ada
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $pub = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey
+          if (-not $pub) { Write-Error "pubkey kosong: jalankan scripts/setup-updater.ps1 lalu commit tauri.conf.json"; exit 1 }
+          if (-not $env:KEY) { Write-Error "Secret TAURI_SIGNING_PRIVATE_KEY belum diisi"; exit 1 }
+
+      - name: Login Google bawaan (.env dari secrets)
+        shell: pwsh
+        env:
+          ID: ${{ secrets.VIZELS_GOOGLE_CLIENT_ID }}
+          SECRET: ${{ secrets.VIZELS_GOOGLE_CLIENT_SECRET }}
+        run: |
+          if ($env:ID) {
+            "VIZELS_GOOGLE_CLIENT_ID=$env:ID`nVIZELS_GOOGLE_CLIENT_SECRET=$env:SECRET`n" | Set-Content -NoNewline -Encoding utf8 .env
+            Write-Host "Client Google bawaan dipakai"
+          } else {
+            Write-Host "Tanpa client Google bawaan"
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri -> target'
+
+      - name: Pasang dependensi
+        run: npm ci
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'Vizels __VERSION__'
+          releaseBody: |
+            Pasang: unduh `Vizels___VERSION___x64-setup.exe` di bawah lalu jalankan.
+            Kalau Windows menampilkan "Windows protected your PC", klik **More info → Run anyway** (installer belum bertanda tangan resmi).
+            Sudah memakai Vizels? Pembaruan masuk otomatis dari dalam aplikasi.
+          releaseDraft: false
+          prerelease: false
+          updaterJsonPreferNsis: true
+          args: --config src-tauri/tauri.release.conf.json

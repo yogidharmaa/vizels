@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Island",
-  "version": "4.0.0",
-  "identifier": "com.yogidharma.island",
+  "productName": "Vizels",
+  "version": "1.0.5",
+  "identifier": "com.yogidharma.vizels",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -13,9 +13,9 @@
     "withGlobalTauri": false,
     "windows": [
       {
-        "label": "island",
-        "title": "Island",
-        "width": 520,
+        "label": "notch",
+        "title": "Vizels",
+        "width": 540,
         "height": 480,
         "resizable": false,
         "maximizable": false,
@@ -25,9 +25,9 @@
         "shadow": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "visible": false,
+        "visible": true,
         "focus": false,
-        "dragDropEnabled": false
+        "dragDropEnabled": true
       }
     ],
     "security": {
@@ -37,13 +37,23 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "YogiDharma",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "shortDescription": "Desktop Dynamic Island",
-    "longDescription": "Island — speed monitor, reminders, Google Calendar/Tasks and now playing in one Dynamic-Island-style pill. By YogiDharma."
+    "shortDescription": "Vizels — notch serbaguna di tepi atas layar",
+    "longDescription": "Vizels: tersembunyi di atas, siap saat dibutuhkan. Pengingat dengan lampiran, agenda Google, musik + lirik, timer fokus, dan kecepatan internet dalam satu notch. By YogiDharma."
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdEODlEMDFEMjg0QjU1NkUKUldSdVZVc29IZENKZmRnVlc5ZkNoTDNpN2R2c2lsU3c5bk5ncHA5Undza0hBM2p4bTBTZ3lNOUUK",
+      "endpoints": ["https://github.com/yogidharmaa/vizels/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

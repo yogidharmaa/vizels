@@ -3,16 +3,53 @@
 use serde::{Deserialize, Serialize};
 
 pub const SPEED_UNITS: [&str; 4] = ["KB/s", "MB/s", "Kbps", "Mbps"];
+/// Notch placement presets (Settings → Tampilan).
+pub const POSITIONS: [&str; 5] = ["top", "top-float", "top-right", "bottom", "free"];
+/// Dot-scroll pages, in their default order.
+pub const PAGES: [&str; 6] = ["home", "reminders", "calendar", "media", "timer", "speed"];
+const FACE_LEFT: [&str; 4] = ["clockDate", "clock", "speed", "today"];
+const FACE_RIGHT: [&str; 4] = ["next", "speed", "today", "none"];
+const LYRICS_SOURCES: [&str; 3] = ["both", "lrclib", "local"];
+
+pub const DEFAULT_SHORTCUT_QUICK: &str = "Ctrl+Alt+R";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    // Island & startup
+    // General
     pub language: String,
-    pub hover_expand: bool,
-    pub dock_top: bool,
     pub splash_enabled: bool,
     pub launch_at_login: bool,
+    /// The first-run "what will you use Vizels for?" screen was answered.
+    pub onboarded: bool,
+    /// Global shortcut for a new reminder (empty = off).
+    pub shortcut_quick: String,
+
+    // Notch (Settings → Tampilan)
+    /// `top` notch · `top-float` pill below the edge · `top-right` notch · `bottom` notch above the taskbar · `free` pill.
+    pub position: String,
+    /// Slim compact notch (24 px instead of 28 px).
+    pub slim: bool,
+    /// Open when the cursor rests on the resting notch (it is click-through until then).
+    pub hover_expand: bool,
+    /// Shrink to a thin line while a fullscreen window (video, game, F11) is active.
+    pub tuck: bool,
+    /// Thin coloured rim so the notch stays visible over dark apps.
+    pub edge_glow: bool,
+    /// Weather on Home.
+    /// Look for a new Vizels version in the background (every 6 hours).
+    pub update_auto: bool,
+    pub weather_enabled: bool,
+    /// Find the place automatically (Windows location, else a guess from the IP).
+    pub weather_auto: bool,
+    /// City typed by the user; when set it wins over the automatic place.
+    pub weather_city: String,
+    pub face_left: String,
+    pub face_right: String,
+    /// Enabled dot-scroll pages in display order.
+    pub pages: Vec<String>,
+    pub reduce_motion: bool,
+
     // Speed alerts
     pub alert_pulse: bool,
     pub alert_popup: bool,
@@ -20,42 +57,103 @@ pub struct Settings {
     pub down_warn_unit: String,
     pub up_warn_val: f64,
     pub up_warn_unit: String,
-    // Reminders
+
+    // Reminders & timer
     pub reminder_windows_notify: bool,
     pub snooze_minutes: u32,
+    pub pomodoro_focus: u32,
+    pub pomodoro_break: u32,
+    pub pomodoro_long_break: u32,
+    pub pomodoro_rounds: u32,
+
     // Google integration (opt-in)
+    /// Manual OAuth client (advanced). Empty → the client baked in at build time.
     pub google_client_id: String,
     pub google_client_secret: String,
     pub calendar_enabled: bool,
     pub tasks_enabled: bool,
+    /// Alert lead when an event has no Google reminders (or they are ignored).
     pub calendar_lead_minutes: u32,
-    // Media (local Windows GSMTC)
+    /// Calendars to show (empty = primary only).
+    pub calendar_ids: Vec<String>,
+    pub follow_google_reminders: bool,
+    pub show_past_events: bool,
+    pub join_button: bool,
+    pub join_lead_minutes: u32,
+
+    // Media (local Windows GSMTC) & lyrics
     pub media_enabled: bool,
+    pub lyrics_enabled: bool,
+    /// The one-time "lyrics come from LRCLIB" card was accepted.
+    pub lyrics_consent: bool,
+    pub lyrics_source: String,
+    pub lyrics_in_notch: bool,
+    pub lyrics_folder: String,
+    pub lyrics_offset_ms: i64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             language: "id".into(),
-            hover_expand: true,
-            dock_top: true,
             splash_enabled: true,
             launch_at_login: false,
+            onboarded: false,
+            shortcut_quick: DEFAULT_SHORTCUT_QUICK.into(),
+
+            position: "top".into(),
+            slim: false,
+            hover_expand: true,
+            tuck: true,
+            edge_glow: true,
+            update_auto: true,
+            weather_enabled: true,
+            weather_auto: true,
+            weather_city: String::new(),
+            face_left: "clockDate".into(),
+            face_right: "next".into(),
+            pages: PAGES.iter().map(|p| p.to_string()).collect(),
+            reduce_motion: false,
+
             alert_pulse: true,
             alert_popup: true,
             down_warn_val: 5.0,
             down_warn_unit: "MB/s".into(),
             up_warn_val: 2.0,
             up_warn_unit: "MB/s".into(),
+
             reminder_windows_notify: true,
             snooze_minutes: 10,
+            pomodoro_focus: 25,
+            pomodoro_break: 5,
+            pomodoro_long_break: 15,
+            pomodoro_rounds: 4,
+
             google_client_id: String::new(),
             google_client_secret: String::new(),
             calendar_enabled: true,
             tasks_enabled: true,
             calendar_lead_minutes: 10,
+            calendar_ids: Vec::new(),
+            follow_google_reminders: true,
+            show_past_events: false,
+            join_button: true,
+            join_lead_minutes: 5,
+
             media_enabled: true,
+            lyrics_enabled: false,
+            lyrics_consent: false,
+            lyrics_source: "both".into(),
+            lyrics_in_notch: true,
+            lyrics_folder: String::new(),
+            lyrics_offset_ms: 0,
         }
+    }
+}
+
+fn one_of(value: &mut String, allowed: &[&str], fallback: &str) {
+    if !allowed.contains(&value.as_str()) {
+        *value = fallback.to_string();
     }
 }
 
@@ -65,22 +163,45 @@ impl Settings {
         if self.language != "en" {
             self.language = "id".into();
         }
-        if !SPEED_UNITS.contains(&self.down_warn_unit.as_str()) {
-            self.down_warn_unit = "MB/s".into();
-        }
-        if !SPEED_UNITS.contains(&self.up_warn_unit.as_str()) {
-            self.up_warn_unit = "MB/s".into();
-        }
+        one_of(&mut self.position, &POSITIONS, "top");
+        one_of(&mut self.face_left, &FACE_LEFT, "clockDate");
+        one_of(&mut self.face_right, &FACE_RIGHT, "next");
+        one_of(&mut self.lyrics_source, &LYRICS_SOURCES, "both");
+        one_of(&mut self.down_warn_unit, &SPEED_UNITS, "MB/s");
+        one_of(&mut self.up_warn_unit, &SPEED_UNITS, "MB/s");
         if !(self.down_warn_val.is_finite() && self.down_warn_val > 0.0) {
             self.down_warn_val = 5.0;
         }
         if !(self.up_warn_val.is_finite() && self.up_warn_val > 0.0) {
             self.up_warn_val = 2.0;
         }
+
+        let mut pages: Vec<String> = Vec::new();
+        for p in &self.pages {
+            if PAGES.contains(&p.as_str()) && !pages.contains(p) {
+                pages.push(p.clone());
+            }
+        }
+        if pages.is_empty() {
+            pages = PAGES.iter().map(|p| p.to_string()).collect();
+        }
+        self.pages = pages;
+
+        self.shortcut_quick = self.shortcut_quick.trim().chars().take(40).collect();
+        self.weather_city = self.weather_city.trim().chars().take(60).collect();
         self.snooze_minutes = self.snooze_minutes.clamp(1, 240);
+        self.pomodoro_focus = self.pomodoro_focus.clamp(5, 120);
+        self.pomodoro_break = self.pomodoro_break.clamp(1, 60);
+        self.pomodoro_long_break = self.pomodoro_long_break.clamp(1, 90);
+        self.pomodoro_rounds = self.pomodoro_rounds.clamp(2, 8);
         self.calendar_lead_minutes = self.calendar_lead_minutes.clamp(1, 120);
+        self.join_lead_minutes = self.join_lead_minutes.clamp(1, 30);
+        self.lyrics_offset_ms = self.lyrics_offset_ms.clamp(-10_000, 10_000);
         self.google_client_id = self.google_client_id.trim().to_string();
         self.google_client_secret = self.google_client_secret.trim().to_string();
+        self.lyrics_folder = self.lyrics_folder.trim().to_string();
+        self.calendar_ids.retain(|c| !c.trim().is_empty());
+        self.calendar_ids.dedup();
         self
     }
 
@@ -101,7 +222,20 @@ impl Settings {
         self.up_warn_val * Self::unit_bytes(&self.up_warn_unit)
     }
 
-    pub fn google_configured(&self) -> bool {
-        !self.google_client_id.is_empty() && !self.google_client_secret.is_empty()
+    /// `notch` for the edge presets, `pill` for the floating ones.
+    pub fn shape(&self) -> &'static str {
+        match self.position.as_str() {
+            "top-float" | "free" => "pill",
+            _ => "notch",
+        }
+    }
+
+    /// `top` (grows down) or `bottom` (grows up, above the taskbar). `free` is decided by position.
+    pub fn fixed_anchor(&self) -> Option<&'static str> {
+        match self.position.as_str() {
+            "bottom" => Some("bottom"),
+            "free" => None,
+            _ => Some("top"),
+        }
     }
 }

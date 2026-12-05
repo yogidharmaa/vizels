@@ -9,7 +9,7 @@ const f = (n: number) => (Math.round(n * 100) / 100).toString();
 
 /**
  * Monotone cubic (Fritsch–Carlson) curve through the points: smooth like the
- * island, but never overshoots below the baseline or above a peak.
+ * notch, but never overshoots below the baseline or above a peak.
  */
 export function smoothPath(pts: Pt[]): string {
   const n = pts.length;

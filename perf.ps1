@@ -1,14 +1,14 @@
 param([int]$Seconds = 60)
 $cores = [Environment]::ProcessorCount
-function Get-IslandProcs {
-  $main = Get-CimInstance Win32_Process -Filter "Name='island.exe'"
+function Get-VizelsProcs {
+  $main = Get-CimInstance Win32_Process -Filter "Name='vizels.exe'"
   $web  = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-          Where-Object { $_.CommandLine -like '*com.yogidharma.island*' }
+          Where-Object { $_.CommandLine -like '*com.yogidharma.vizels*' }
   @($main) + @($web) | Where-Object { $_ } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
 }
 $prev = @{}; $rows = @()
 for ($i = 0; $i -le $Seconds; $i++) {
-  $ps = Get-IslandProcs
+  $ps = Get-VizelsProcs
   $cpu = 0
   foreach ($p in $ps) {
     $t = $p.TotalProcessorTime.TotalMilliseconds

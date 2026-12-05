@@ -1,9 +1,8 @@
 <script lang="ts">
-  // Startup splash (V.3): logo, staged status line and a progress ring.
+  // Startup splash: logo, staged status line and a progress ring.
   import { onMount } from 'svelte';
   import { t } from '../lib/state.svelte';
   import type { I18nKey } from '../lib/i18n';
-  import Icon from '../ui/Icon.svelte';
 
   const DURATION = 2600;
   const STAGES: [number, I18nKey][] = [
@@ -37,7 +36,17 @@
 </script>
 
 <div class="splash">
-  <span class="logo"><Icon name="bolt" size={17} /></span>
+  <span class="logo" aria-hidden="true">
+    <svg width="18" height="18" viewBox="0 0 120 120">
+      <defs>
+        <linearGradient id="splash-v" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#2DD4BF" />
+          <stop offset="1" stop-color="#8B5CF6" />
+        </linearGradient>
+      </defs>
+      <path d="M31 36 L60 90 L89 36" fill="none" stroke="url(#splash-v)" stroke-width="19" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  </span>
   <div class="txt">
     <div class="t-title">{t('app.name')}</div>
     {#key stage}
@@ -77,7 +86,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 0 17px;
+    padding: 0 14px;
   }
   .logo {
     display: grid;
@@ -85,9 +94,9 @@
     flex: none;
     width: 34px;
     height: 34px;
-    border-radius: 50%;
-    background: linear-gradient(135deg, var(--teal), var(--purp));
-    color: #0b0b0d;
+    border-radius: 10px;
+    background: #111114;
+    box-shadow: inset 0 0 0 1px #26262c;
   }
   .txt {
     flex: 1;

@@ -3,7 +3,7 @@
 //! Providers (speed, reminders, calendar, tasks, media) describe what they
 //! want to show as an [`Activity`]. The bus keeps a snapshot and forwards
 //! changes to the UI (`activity:upsert` / `activity:remove`), where the
-//! Activity Manager decides what the island shows.
+//! Activity Manager decides what the notch shows.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,7 +18,7 @@ use crate::util;
 pub struct Activity {
     /// Stable id, e.g. `reminder:12`, `cal:<eventId>`, `media`, `speed-alert:down`.
     pub id: String,
-    /// `speed` | `reminder` | `calendar` | `tasks` | `media` | `system`
+    /// `speed` | `reminder` | `calendar` | `tasks` | `media` | `timer` | `system` | `update`
     pub source: String,
     /// Provider-specific state: `due`, `upcoming`, `soon`, `start`, `playing`, `alert`…
     pub kind: String,
@@ -26,15 +26,16 @@ pub struct Activity {
     pub subtitle: Option<String>,
     pub starts_at: Option<i64>,
     pub ends_at: Option<i64>,
-    /// Higher wins. Reminder due 100 · calendar 90 · speed alert 80 · upcoming reminder 60 · media 40.
+    /// Higher wins. Reminder due 100 · timer done 95 · calendar 90 · speed alert 80 ·
+    /// Google re-auth 70 · update 65 · upcoming reminder 60 · media 40 (paused 38).
     pub priority: i32,
-    /// `primary` (may own the compact island), `bubble` (split-island side bubble) or `none`.
+    /// `primary` (may own the resting notch) or `none` (pop-up / pages only).
     pub slot: String,
-    /// Pop the island open when first seen (per `popup_key`).
+    /// Pop the notch open when first seen (per `popup_key`).
     pub popup: bool,
     pub popup_key: String,
     pub expires_at: Option<i64>,
-    /// Image as a `data:` URL (album art).
+    /// Image as a `data:` URL (unused for media: art travels as `media:art`).
     pub artwork: Option<String>,
     /// Action ids the UI renders as buttons (`done`, `snooze`, `open`, `dismiss`, `toggle`…).
     pub actions: Vec<String>,
@@ -162,8 +163,8 @@ impl ActivityBus {
     }
 }
 
-/// Windows toast notification (used when the island is hidden, in ghost
-/// mode, or when the user opted in for reminders).
+/// Windows toast notification (used when the notch is hidden, or when the
+/// user opted in for reminders).
 pub fn windows_notify(app: &AppHandle, title: &str, body: &str) {
     use tauri_plugin_notification::NotificationExt;
     if let Err(e) = app.notification().builder().title(title).body(body).show() {

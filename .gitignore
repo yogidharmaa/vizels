@@ -5,7 +5,10 @@ src-tauri/gen/
 *.log
 .DS_Store
 
-.env*
+# Rahasia & data lokal — jangan pernah di-commit
+.env
+.env.*
+!.env.example
 *.db
 *.pem
 *.key

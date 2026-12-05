@@ -1,21 +1,33 @@
 <script lang="ts">
-  // Pop-up for an activity: speed alert (slim, V.3), reminder due, calendar
-  // event soon / now, Google re-auth notice. Actions talk to the backend.
+  // Pop-up for an activity: speed alert (slim), "Waktunya!" reminder with its
+  // attachments (click = open, right click = show in folder, missing = find
+  // again), calendar event (Join for meetings), timer finished, Google re-auth.
   import { store, t } from '../lib/state.svelte';
   import { fmtClock } from '../lib/format';
   import { fmtDuration } from '../lib/i18n';
+  import type { Attachment } from '../lib/types';
   import Icon from '../ui/Icon.svelte';
+  import FileBadge from '../ui/FileBadge.svelte';
 
   const a = $derived(store.alertAct);
   const speed = $derived(a && a.source === 'speed' ? store.speedAlertText(a) : null);
+  /** Other reminders ringing at the same time (tap one to show it here). */
+  const others = $derived(a?.source === 'reminder' ? store.dueList.filter((x) => x.id !== a.id) : []);
+
+  /** Fresh attachment state (a relinked file updates the chip). */
+  const files = $derived.by((): Attachment[] => {
+    if (!a || a.source !== 'reminder') return [];
+    const live = store.reminders.find((r) => r.id === a.data?.reminderId);
+    return live?.attachments ?? (a.data?.attachments as Attachment[] | undefined) ?? [];
+  });
 
   const sub = $derived.by(() => {
     if (!a) return '';
     const now = store.now;
     if (a.source === 'reminder') {
       const due = a.startsAt ?? now;
-      const rep = a.data?.repeat && a.data.repeat !== 'none' ? ` · ${t(`rep.${a.data.repeat}` as 'rep.daily')}` : '';
-      return `${t('rem.dueAt', { t: fmtClock(due) })}${rep}`;
+      const rep = a.data?.repeat ?? 'none';
+      return `${t('rem.dueAt', { t: fmtClock(due) })} · ${t(`rep.${rep as 'none'}`)}`;
     }
     if (a.source === 'calendar') {
       const start = a.startsAt ?? now;
@@ -23,17 +35,46 @@
         start > now + 30_000
           ? t('cal.startsIn', { d: fmtDuration(store.lang, start - now) })
           : `${t('cal.now')} · ${fmtClock(start)}–${fmtClock(a.endsAt ?? start)}`;
-      return a.subtitle ? `${when} · ${a.subtitle}` : when;
+      return a.subtitle && !a.actions.includes('join') ? `${when} · ${a.subtitle}` : when;
+    }
+    if (a.source === 'timer') {
+      const next = a.data?.next as string | null;
+      if (next === 'focus') return t('timer.startFocus');
+      if (next) return t('timer.startBreak');
+      return t('timer.again');
     }
     if (a.source === 'system' && a.kind === 'reauth') return t('reauth.sub');
+    if (a.source === 'update') return t('upd.sub', { v: String(a.data?.current ?? '') });
     return a.subtitle ?? '';
   });
+
+  const timerTitle = $derived.by(() => {
+    const phase = a?.data?.phase as string | undefined;
+    if (phase === 'focus') return t('timer.focusDone');
+    if (phase === 'break' || phase === 'long') return t('timer.breakDone');
+    return t('timer.doneTitle');
+  });
+
+  let strip: HTMLDivElement | undefined = $state();
+  let atEnd = $state(true);
+  function onStripScroll() {
+    const el = strip;
+    if (el) atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 4;
+  }
+  $effect(() => {
+    void files.length;
+    onStripScroll();
+  });
+  function stripWheel(e: WheelEvent) {
+    if (!strip) return;
+    strip.scrollLeft += e.deltaY + e.deltaX;
+  }
 </script>
 
 {#if a && speed}
   <div class="slim">
     <span class="disc" style:--halo="#3b2e08" style:--core="var(--yel)" style:--glyph="#1c1400">
-      <Icon name="bolt" size={15} />
+      <Icon name="bolt" size={14} />
     </span>
     <div class="txt">
       <div class="t-body-b ellipsis">{speed.title}</div>
@@ -45,26 +86,85 @@
   <div class="rich {a.source}">
     <div class="top">
       {#if a.source === 'reminder'}
-        <span class="disc ring" style:--halo="#3b2e08" style:--core="var(--yel)" style:--glyph="#1c1400">
+        <span class="disc big ring" style:--halo="#3b2e08" style:--core="var(--yel)" style:--glyph="#1c1400">
           <Icon name="bell" size={17} stroke={2.2} />
         </span>
       {:else if a.source === 'calendar'}
-        <span class="disc" style:--halo="#0c2533" style:--core="var(--blue)">
-          <Icon name="calendar" size={16} stroke={2.2} />
+        <span class="disc big" style:--halo="#0c2533" style:--core="var(--blue)">
+          <Icon name={a.actions.includes('join') ? 'video' : 'calendar'} size={16} stroke={2.2} />
+        </span>
+      {:else if a.source === 'timer'}
+        <span class="disc big" style:--halo="#0f2a27" style:--core="#0d9488">
+          <Icon name="timer" size={16} stroke={2.2} />
+        </span>
+      {:else if a.source === 'update'}
+        <span class="disc big" style:--halo="#0c2533" style:--core="#0ea5e9">
+          <Icon name="down" size={16} stroke={2.4} />
         </span>
       {:else}
-        <span class="disc" style:--halo="#1f2937" style:--core="#334155">
+        <span class="disc big" style:--halo="#1f2937" style:--core="#334155">
           <Icon name="google" size={16} stroke={2.4} />
         </span>
       {/if}
       <div class="txt">
         <div class="kicker">
-          {#if a.source === 'reminder'}{t('rem.due')}{:else if a.source === 'calendar'}{t('tab.calendar')}{:else}Google{/if}
+          {#if a.source === 'reminder'}{t('rem.due')}{#if others.length}<span class="cnt">{t('rem.dueCount', { n: others.length + 1 })}</span>{/if}{:else if a.source === 'calendar'}{t('page.calendar')}{:else if a.source === 'timer'}{t('timer.kicker')}{:else if a.source === 'update'}{t('upd.kicker')}{:else}Google{/if}
         </div>
-        <div class="t-title ellipsis">{a.source === 'system' ? t('reauth.title') : a.title}</div>
+        <div class="t-title ellipsis">
+          {a.source === 'system'
+            ? t('reauth.title')
+            : a.source === 'timer'
+              ? timerTitle
+              : a.source === 'update'
+                ? t('upd.title', { v: a.title })
+                : a.title}
+        </div>
         <div class="t-small ellipsis">{sub}</div>
       </div>
     </div>
+
+    {#if files.length}
+      <div class="files">
+        <div class="fh">
+          <span class="tag">{t('form.attachments', { n: files.length })}</span>
+          <span class="hint">{t('att.hint')}</span>
+        </div>
+        <div class="wrap" class:fade={!atEnd}>
+          <div class="strip" bind:this={strip} onscroll={onStripScroll} onwheel={stripWheel}>
+            {#each files as f (f.id)}
+              <button
+                type="button"
+                class="chip"
+                class:missing={f.missing}
+                title={f.target}
+                onclick={() => store.openAttachment(f)}
+                oncontextmenu={(e: MouseEvent) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  store.revealAttachment(f);
+                }}
+              >
+                <FileBadge kind={f.kind} target={f.target} size={24} missing={f.missing} />
+                <span class="ellipsis">{f.missing ? t('att.missing', { name: f.name }) : f.name}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    {#if others.length}
+      <div class="others">
+        <span class="tag">{t('rem.alsoDue')}</span>
+        {#each others.slice(0, 3) as o (o.id)}
+          <button type="button" class="other" title={o.title} onclick={() => store.showAlert(o)}>
+            <i class="odot"></i><span class="ellipsis">{o.title}</span>
+          </button>
+        {/each}
+        {#if others.length > 3}<span class="tag">+{others.length - 3}</span>{/if}
+      </div>
+    {/if}
+
     <div class="row">
       {#if a.source === 'reminder'}
         <button type="button" class="btn big" onclick={() => store.act(a, 'snooze')}>
@@ -75,11 +175,31 @@
         </button>
       {:else if a.source === 'calendar'}
         <button type="button" class="btn big" onclick={() => store.act(a, 'dismiss')}>{t('cal.dismiss')}</button>
-        {#if a.actions.includes('open')}
+        {#if a.actions.includes('join')}
+          <button type="button" class="btn big ok" onclick={() => store.act(a, 'join')}>
+            <Icon name="video" size={13} />{t('cal.join')}
+          </button>
+        {:else if a.actions.includes('open')}
           <button type="button" class="btn big primary" onclick={() => store.act(a, 'open')}>
             <Icon name="link" size={13} />{t('cal.open')}
           </button>
         {/if}
+      {:else if a.source === 'timer'}
+        <button type="button" class="btn big" onclick={() => store.act(a, 'dismiss')}>{t('cal.dismiss')}</button>
+        {#if a.actions.includes('next')}
+          <button type="button" class="btn big ok" onclick={() => store.act(a, 'next')}>
+            <Icon name="play" size={12} />{a.data?.next === 'focus' ? t('timer.startFocus') : t('timer.startBreak')}
+          </button>
+        {:else}
+          <button type="button" class="btn big ok" onclick={() => store.act(a, 'restart')}>
+            <Icon name="reset" size={13} />{t('timer.again')}
+          </button>
+        {/if}
+      {:else if a.source === 'update'}
+        <button type="button" class="btn big" onclick={() => store.act(a, 'dismiss')}>{t('reauth.later')}</button>
+        <button type="button" class="btn big ok" onclick={() => store.act(a, 'install')}>
+          <Icon name="down" size={14} stroke={2.4} />{t('upd.install')}
+        </button>
       {:else}
         <button type="button" class="btn big" onclick={() => store.act(a, 'dismiss')}>{t('reauth.later')}</button>
         <button type="button" class="btn big primary" onclick={() => store.act(a, 'settings')}>
@@ -96,8 +216,12 @@
     inset: 0;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 0 20px 0 13px;
+    gap: 11px;
+    padding: 0 18px 0 11px;
+  }
+  .slim .disc {
+    width: 34px;
+    height: 34px;
   }
   .txt {
     flex: 1;
@@ -112,16 +236,19 @@
     color: var(--purp);
   }
   .rich {
-    position: absolute;
-    inset: 0;
     display: flex;
     flex-direction: column;
-    padding: 16px 18px 16px 16px;
+    gap: 12px;
+    padding: 16px 16px 14px;
   }
   .top {
     display: flex;
     align-items: center;
-    gap: 13px;
+    gap: 12px;
+  }
+  .disc.big {
+    width: 40px;
+    height: 40px;
   }
   .kicker {
     font: 700 10px/1 var(--font);
@@ -133,16 +260,118 @@
   .calendar .kicker {
     color: var(--blue-rim);
   }
+  .timer .kicker {
+    color: var(--teal);
+  }
   .system .kicker {
     color: var(--txt2);
   }
   .disc.ring {
     animation: ring 1.4s ease-out infinite;
   }
+  .files {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .fh {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .hint {
+    font: 400 10.5px/1 var(--font);
+    color: var(--dim);
+    white-space: nowrap;
+  }
+  .wrap {
+    position: relative;
+  }
+  .wrap.fade::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 48px;
+    background: linear-gradient(90deg, rgba(0, 0, 0, 0), #000);
+    pointer-events: none;
+  }
+  .strip {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .strip::-webkit-scrollbar {
+    display: none;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    max-width: 230px;
+    height: 36px;
+    padding: 0 12px 0 6px;
+    border-radius: 12px;
+    background: #111115;
+    box-shadow: inset 0 0 0 1px #22222a;
+    font: 500 12.5px/1 var(--font);
+    color: var(--txt);
+  }
+  .chip:hover {
+    background: #17171c;
+  }
+  .chip.missing {
+    box-shadow: inset 0 0 0 1px #854d0e;
+    color: #fde68a;
+  }
   .row {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-    margin-top: auto;
+  }
+  .row .btn.big {
+    height: 34px;
+    border-radius: 17px;
+  }
+  .cnt {
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 8px;
+    background: #3b2e08;
+    color: var(--yel);
+  }
+  .others {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .other {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 150px;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 12px;
+    background: #17150b;
+    box-shadow: inset 0 0 0 1px #3b2e08;
+    color: #fde68a;
+    font: 500 11.5px/1 var(--font);
+  }
+  .other:hover {
+    background: #221d0a;
+  }
+  .odot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--yel);
   }
 </style>

@@ -3,25 +3,35 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   Activity,
+  Attachment,
+  AttachmentDraft,
   GoogleData,
   GoogleStatus,
   HitRect,
-  IslandInfo,
+  LyricsData,
+  MediaArt,
+  NotchInfo,
   Reminder,
-  ReportMode,
   Repeat,
+  ReportMode,
   Settings,
   SpeedSnapshot,
+  TimerMode,
+  TimerView,
+  UpdateInfo,
   UsageReport,
 } from './types';
 
+export type MediaAction = 'toggle' | 'next' | 'prev' | 'shuffle' | 'repeat' | 'seek' | 'volume';
+
 export const api = {
-  islandSetHitRects: (rects: HitRect[]) => invoke<void>('island_set_hit_rects', { rects }),
-  islandStartDrag: () => invoke<void>('island_start_drag'),
-  islandInfo: () => invoke<IslandInfo>('island_info'),
-  islandSetGhost: (on: boolean) => invoke<void>('island_set_ghost', { on }),
-  islandFocus: () => invoke<void>('island_focus'),
-  islandHide: () => invoke<void>('island_hide'),
+  notchSetHitRects: (rects: HitRect[], passive: boolean) =>
+    invoke<void>('notch_set_hit_rects', { rects, passive }),
+  notchStartDrag: () => invoke<void>('notch_start_drag'),
+  notchInfo: () => invoke<NotchInfo>('notch_info'),
+  shortcutsPause: (paused: boolean) => invoke<void>('shortcuts_pause', { paused }),
+  notchFocus: () => invoke<void>('notch_focus'),
+  notchHide: () => invoke<void>('notch_hide'),
   appQuit: () => invoke<void>('app_quit'),
   openUrl: (url: string) => invoke<void>('open_url', { url }),
 
@@ -39,21 +49,44 @@ export const api = {
   activityAction: (id: string, action: string) => invoke<void>('activity_action', { id, action }),
 
   remindersList: () => invoke<Reminder[]>('reminders_list'),
-  reminderAdd: (title: string, dueAt: number, repeat: Repeat) =>
-    invoke<Reminder>('reminder_add', { title, dueAt, repeat }),
-  reminderUpdate: (id: number, title: string, dueAt: number, repeat: Repeat) =>
-    invoke<void>('reminder_update', { id, title, dueAt, repeat }),
+  reminderAdd: (title: string, dueAt: number, repeat: Repeat, attachments: AttachmentDraft[]) =>
+    invoke<Reminder>('reminder_add', { title, dueAt, repeat, attachments }),
+  reminderUpdate: (id: number, title: string, dueAt: number, repeat: Repeat, attachments: AttachmentDraft[]) =>
+    invoke<void>('reminder_update', { id, title, dueAt, repeat, attachments }),
   reminderDelete: (id: number) => invoke<void>('reminder_delete', { id }),
   reminderComplete: (id: number) => invoke<void>('reminder_complete', { id }),
   reminderSnooze: (id: number, minutes: number | null = null) => invoke<void>('reminder_snooze', { id, minutes }),
+
+  attachmentInspect: (paths: string[]) => invoke<AttachmentDraft[]>('attachment_inspect', { paths }),
+  attachmentPick: (kind: 'file' | 'folder') => invoke<AttachmentDraft[]>('attachment_pick', { kind }),
+  attachmentOpen: (id: number, confirmed: boolean) => invoke<void>('attachment_open', { id, confirmed }),
+  attachmentOpenTarget: (kind: string, target: string, confirmed: boolean) =>
+    invoke<void>('attachment_open_target', { kind, target, confirmed }),
+  updateCheck: () => invoke<UpdateInfo | null>('update_check'),
+  updateInstall: () => invoke<void>('update_install'),
+  /** Windows location as [lat, lon]; rejects when location is off. */
+  locationGet: () => invoke<[number, number]>('location_get'),
+  attachmentReveal: (id: number) => invoke<void>('attachment_reveal', { id }),
+  attachmentRelink: (id: number, kind: string) => invoke<Attachment | null>('attachment_relink', { id, kind }),
+  attachmentRemove: (id: number) => invoke<void>('attachment_remove', { id }),
 
   googleStatus: () => invoke<GoogleStatus>('google_status'),
   googleData: () => invoke<GoogleData>('google_data'),
   googleConnect: () => invoke<GoogleStatus>('google_connect'),
   googleDisconnect: () => invoke<GoogleStatus>('google_disconnect'),
-  googleSyncNow: () => invoke<void>('google_sync_now'),
+  googleSyncNow: (force: boolean) => invoke<void>('google_sync_now', { force }),
 
-  mediaControl: (action: 'toggle' | 'next' | 'prev') => invoke<void>('media_control', { action }),
+  mediaControl: (action: MediaAction, value: number | null = null) =>
+    invoke<void>('media_control', { action, value }),
+  mediaArt: () => invoke<MediaArt>('media_art'),
+  lyricsGet: () => invoke<LyricsData>('lyrics_get'),
+
+  timerGet: () => invoke<TimerView>('timer_get'),
+  timerStart: (mode: TimerMode, minutes: number | null) => invoke<TimerView>('timer_start', { mode, minutes }),
+  timerToggle: () => invoke<TimerView>('timer_toggle'),
+  timerReset: () => invoke<TimerView>('timer_reset'),
+  timerAdd: (seconds: number) => invoke<TimerView>('timer_add', { seconds }),
+  timerSkip: () => invoke<TimerView>('timer_skip'),
 };
 
 /** Subscribes to a backend event and unwraps its payload. */

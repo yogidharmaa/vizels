@@ -38,7 +38,7 @@ export function renderReportPng(rep: UsageReport, lang: Lang): string {
   ctx.fillStyle = '#0a0a0c';
   ctx.fillRect(0, 0, W, H);
 
-  // Island card
+  // Notch card
   rrect(ctx, 24, 24, W - 24, H - 24, 44);
   ctx.fillStyle = '#000000';
   ctx.fill();
