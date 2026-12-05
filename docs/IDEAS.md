@@ -44,3 +44,21 @@ untuk perubahan dari luar: apa pun yang ditambah/dihapus lewat Vizels sendiri TI
 
 **Risiko:** id yang bergeser karena sinkron sebagian (error jaringan) bisa memicu notif ganda → hanya bandingkan
 setelah sinkron *berhasil penuh*, dan simpan id secara lokal (SQLite) supaya restart tidak memicu ulang.
+
+## Hemat kuota Google API saat beta (dicatat 6 Des 2026)
+
+**Latar:** semua pengguna client ID bawaan berbagi kuota proyek yang sama. Dicek di Console (6 Des 2026):
+- Tasks API: **50.000 permintaan/hari** (adjustable). Pemakaian dev 1 orang ≈ 3.000–3.400/hari.
+- Calendar API: 10.000/menit, 600/menit/user, tanpa batas harian → bukan masalah.
+- Alert kuota 80% sudah dibuat di Console untuk Tasks dan Calendar (email).
+
+**Perkiraan:** ±3.000 permintaan Tasks/hari per pengguna yang menyala terus (polling 60 dtk, `SYNC_INTERVAL_SECS` di
+`src-tauri/src/google.rs`) → 10 pengguna ≈ 60% kuota, ±15 pengguna ≈ batas.
+
+**Rencana hemat (kerjakan kalau alert 80% berbunyi / pengguna mulai >10)**
+1. Polling adaptif: 60 dtk saat notch dibuka / baru dipakai, ±5 menit saat idle (turun sampai ±80%).
+   Catatan: ini menunda notif "agenda/tugas ditambah dari luar" sampai ±5 menit saat idle; samakan nilainya.
+2. Hentikan polling saat PC terkunci / idle lama.
+3. Minta hanya yang berubah (`updatedMin` / ETag) supaya respons kecil.
+4. Kalau tetap kurang: ajukan kenaikan kuota lewat tombol Edit quota (setelah verifikasi Google).
+Pengguna mahir bisa memakai client ID sendiri ("Atur Client ID") sehingga tidak berbagi kuota.
