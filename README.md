@@ -1,4 +1,4 @@
-# Vizels 1.0.5
+# Vizels 1.0.6
 
 **Tersembunyi di atas, siap saat dibutuhkan.**
 
@@ -36,7 +36,7 @@ npm run tauri dev      # mode pengembangan
 npm run tauri build    # installer
 ```
 
-Hasil: `src-tauri\target\release\bundle\nsis\Vizels_1.0.5_x64-setup.exe`.
+Hasil: `src-tauri\target\release\bundle\nsis\Vizels_1.0.6_x64-setup.exe`.
 Build Rust pertama agak lama (±3–6 menit), berikutnya cepat.
 
 Kalau npm menolak menjalankan skrip `esbuild`: `npm install-scripts approve esbuild` lalu `npm rebuild esbuild`.
@@ -148,7 +148,8 @@ Kalau ada, notch menawarkan **Pasang**: unduh, pasang (jendela kecil Windows), l
    bawaan) `VIZELS_GOOGLE_CLIENT_ID`, `VIZELS_GOOGLE_CLIENT_SECRET` dari `.env`.
 3. GitHub repo → Settings → Pages → Source: **GitHub Actions** (untuk situs `site/`).
 
-**Merilis versi baru:** naikkan versi di `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`,
+**Merilis versi baru (satu perintah):** `powershell -ExecutionPolicy Bypass -File scripts\release.ps1 1.0.7`
+(naikkan versi di 4 file, commit, tag, push). Manualnya: naikkan versi di `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`,
 commit + push, lalu:
 
 ```powershell
@@ -184,7 +185,7 @@ vizels/
 ├─ scripts/setup-updater.ps1     kunci tanda tangan pembaruan (sekali)
 ├─ .github/workflows/            release.yml (installer + latest.json), pages.yml (situs)
 ├─ docs/VIZELS_BLUEPRINT.md      rancangan & keputusan
-└─ tests/run.ts                  134 unit test
+└─ tests/run.ts                  135 unit test
 ```
 
 ## 9. Pengembangan
@@ -200,6 +201,6 @@ cd src-tauri; cargo clippy
 
 Kode ini disusun di lingkungan tanpa Windows dan tanpa unduh paket. Yang sudah dicek: Rust lolos
 `cargo check` terhadap tiruan API (konfigurasi Windows & non-Windows, 0 error), semua skrip dan ekspresi
-template lolos `tsc`, nama perintah/argumen/event IPC cocok dengan Rust, dan 134 unit test lulus di 5 zona waktu.
+template lolos `tsc`, nama perintah/argumen/event IPC cocok dengan Rust, dan 135 unit test lulus di 5 zona waktu.
 Build pertama di Windows masih mungkin memunculkan error kecil (tanda tangan fungsi crate). Kalau muncul,
 salin pesan error-nya untuk diperbaiki.

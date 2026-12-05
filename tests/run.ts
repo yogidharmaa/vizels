@@ -256,9 +256,9 @@ check('axis', fmtAxis(0) === '0' && fmtAxis(512 * 1024) === '512K' && fmtAxis(4.
 
   check('wheel: one flick = one page', run(flick(1)).turns.join() === '1');
   check('wheel: slow swipe turns', run([[3, 0], [6, 0], [9, 0], [10, 0]]).turns.join() === '1');
-  const onTop = run([...flick(1).slice(0, 4), ...inertia, [45, 0], [70, 0], [95, 0], [80, 0], [60, 0]]);
+  const onTop = run([...flick(1).slice(0, 4), ...inertia, [45, 0, 60], [70, 0], [95, 0], [80, 0], [60, 0]]);
   check('wheel: new swipe on top of inertia', onTop.turns.join() === '1,1', onTop.turns.join());
-  const back = run([...flick(1).slice(0, 6), [-5, 0], [-20, 0], [-40, 0]]);
+  const back = run([...flick(1).slice(0, 6), [-5, 0, 120], [-20, 0], [-40, 0]]);
   check('wheel: quick reversal', back.turns.join() === '1,-1', back.turns.join());
   const tail = run([...flick(1), [1, -2], [0, -3], [1, -2]]);
   check('wheel: tail noise on the other axis', tail.turns.join() === '1', tail.turns.join());
@@ -275,6 +275,8 @@ check('axis', fmtAxis(0) === '0' && fmtAxis(512 * 1024) === '512K' && fmtAxis(4.
   const p = new WheelPager();
   const lines = p.feed({ dx: 0, dy: 3, mode: 1, t: 5, shift: false }, () => false);
   check('wheel: line mode', lines.turn === 1);
+  const frantic = run(Array.from({ length: 30 }, (_, i) => [i % 2 ? -60 : 60, 0, 10] as Ev));
+  check('wheel: frantic back-and-forth is rate limited', frantic.turns.length <= 3, String(frantic.turns.length));
 }
 
 // ------------------------------------------------------------ weather (automatic place)

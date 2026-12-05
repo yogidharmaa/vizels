@@ -1,9 +1,9 @@
-# Vizels 1.0.5 — Blueprint
+# Vizels 1.0.6 — Blueprint
 
 **Vizels** (*Visor* + *Bezels*) — notch serbaguna untuk Windows: pengingat dengan lampiran, Google Calendar &
 Tasks (hanya baca) dengan tombol Gabung rapat, media + lirik opsional, Timer/Pomodoro, dan monitor internet.
 Penerus Island V.4.0 / NetSpeed Monitor V.3. Stack: **Tauri 2.13 + Svelte 5 (TypeScript) + Rust**.
-Tagline: "Tersembunyi di atas, siap saat dibutuhkan." Identifier `com.yogidharma.vizels`, exe `vizels.exe`, versi 1.0.5.
+Tagline: "Tersembunyi di atas, siap saat dibutuhkan." Identifier `com.yogidharma.vizels`, exe `vizels.exe`, versi 1.0.6.
 
 Dokumen ini = acuan pengembangan berikutnya. Bagian 1–12 menggambarkan kode **seperti yang dibangun** (build ke-2,
 4 Des 2026, plus perbaikan 1.0.1 dari uji pertama user, 5 Des 2026); bagian 13–16 berisi keputusan, penyimpangan dari
@@ -30,9 +30,14 @@ kanvas, daftar perbaikan 1.0.1, dan riwayat.
   `release.yml`, kunci lewat `scripts/setup-updater.ps1`), halaman browser setelah login Google dirapikan
   (`oauth_page.html`), situs `site/` (beranda + kebijakan privasi, GitHub Pages) untuk Google **Production**,
   scroll/swipe pindah halaman ditulis ulang (`lib/wheel.ts`). Rencana tes terbuka ke beberapa orang sebelum rilis umum.
+  Repo pindah ke `github.com/yogidharmaa/vizels`.
+- **1.0.6 (5 Des 2026):** scroll sangat cepat merusak tata letak (titik halaman di atas, isi halaman terpotong di bawah).
+  Penyebab: `{#key store.activePage}` di Pager; halaman yang sedang keluar ikut membaca `activePage` dan berganti isi.
+  Perbaikan: `{#each [store.activePage] as page (page)}` (halaman keluar memegang isinya sendiri), `pageIn` menghapus
+  `position` sisa `pageOut`, dan jeda minimum 140 ms antar-perpindahan (`minGapMs`). Rilis pertama lewat updater/GitHub.
 - Verifikasi tiap rilis: `cargo check` terhadap stub API (cfg non-Windows + cfg Windows dipaksa) → 0 error; konverter
   `.svelte → .ts` + `tsc` → 0 error; props komponen, perintah/argumen/event IPC cocok (47 perintah, 19 event);
-  lint pola Svelte 5; **134 unit test** lulus di 5 zona waktu.
+  lint pola Svelte 5; **135 unit test** lulus di 5 zona waktu.
 - Titik rawan API yang hanya bisa dipastikan di Windows (lolos build 1.0.0 di PC user):
   - `windows` 0.62 Core Audio (`audio.rs`: `IMMDeviceEnumerator`, `IAudioSessionManager2`, `ISimpleAudioVolume`, `CoCreateInstance`);
   - `IReference<T>::Value()` untuk shuffle/repeat GSMTC (`media.rs`);
@@ -155,7 +160,7 @@ Tidak ada yang mengklaim → wajah default (kiri/kanan bisa diatur: jam + tangga
 - **Shortcut:** Ctrl+Alt+R pengingat baru; bisa direkam ulang di Pengaturan (shortcut global dilepas selama merekam;
   gagal daftar → peringatan di baris itu, bukan toast).
 - **Navigasi:** scroll / ‹ › / ←→ pindah halaman; setelah halaman terakhir kembali ke yang pertama (dan sebaliknya).
-  Musik diputar → buka Beranda. Logika roda/touchpad di `lib/wheel.ts` (`WheelPager`, 11 unit test): satu *burst*
+  Musik diputar → buka Beranda. Logika roda/touchpad di `lib/wheel.ts` (`WheelPager`, 12 unit test): satu *burst*
   (event tanpa jeda 140 ms) = satu gerakan; sumbu dikunci di awal burst; satu gerakan = satu halaman (ambang 24 px,
   satuan baris/halaman dinormalkan). Setelah berpindah, sisa burst diabaikan **kecuali** arah berbalik (≥ 4 px),
   kecepatan naik lagi setelah sempat turun (swipe baru di atas inersia: > titik terendah × 1,6 + 6, ≥ 60 ms), atau roda
@@ -314,6 +319,7 @@ harian/mingguan/bulanan dengan daftar aplikasi, ekspor PNG 1920×1080, impor riw
 | (1.0.4) Tembus-pandang juga di aplikasi lain | Hanya browser (daftar nama proses) |
 | (1.0.4) Cuaca tidak tampil (kota kosong) | Lokasi otomatis default nyala: lokasi Windows → tebakan IP; kota yang diketik menggantikan |
 | (1.0.5) Scroll/swipe cepat sering tidak pindah panel | `lib/wheel.ts`: daftar di ujung → pindah halaman; swipe baru di atas inersia & balik arah langsung dikenali |
+| (1.0.6) Scroll terlalu cepat → notch rusak (titik di atas, isi terpotong) | Keyed each + reset posisi + jeda 140 ms antar-perpindahan |
 | (1.0.5) Update harus build + install manual | Updater dalam aplikasi + rilis GitHub otomatis |
 | (1.0.5) Halaman login Google kurang bagus | **Beres:** `oauth_page.html` |
 | (1.0.5) Token Google berakhir tiap 7 hari | Publish ke Production (tanpa verifikasi dulu) + situs privasi |

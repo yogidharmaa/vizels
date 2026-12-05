@@ -24,7 +24,9 @@ export function contentOut(_node: Element, { duration = 90 } = {}): TransitionCo
 }
 
 /** Dot scroll: the next page slides in from the side it comes from. */
-export function pageIn(_node: Element, { dir = 1, duration = 300 } = {}): TransitionConfig {
+export function pageIn(node: Element, { dir = 1, duration = 300 } = {}): TransitionConfig {
+  // The page entering always holds the height (never left out of the flow).
+  if (node instanceof HTMLElement) node.style.position = '';
   if (calm()) return { duration: 140, css: (t) => `opacity:${t}` };
   return {
     duration,

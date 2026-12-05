@@ -41,9 +41,11 @@ export interface WheelOptions {
   repeatMs: number;
   /** Speed (px per event) that counts as a steady mouse spin. */
   steadyMag: number;
+  /** Shortest time between two page turns (lets the slide animation start). */
+  minGapMs: number;
 }
 
-const DEFAULTS: WheelOptions = { threshold: 24, restMs: 140, repeatMs: 450, steadyMag: 50 };
+const DEFAULTS: WheelOptions = { threshold: 24, restMs: 140, repeatMs: 450, steadyMag: 50, minGapMs: 140 };
 const LINE_PX = 33;
 const PAGE_PX = 400;
 
@@ -61,6 +63,7 @@ export class WheelPager {
   /** Direction of the last turn while its burst lasts (0 = free). */
   private locked: -1 | 0 | 1 = 0;
   private lockedAt = 0;
+  private lastTurn = -Infinity;
   private peak = 0;
   private trough = Infinity;
 
@@ -134,6 +137,8 @@ export class WheelPager {
     if (this.acc !== 0 && Math.sign(this.acc) !== dir) this.acc = 0;
     this.acc += delta;
     if (Math.abs(this.acc) < this.o.threshold) return { consume: true, turn: 0 };
+    if (e.t - this.lastTurn < this.o.minGapMs) return { consume: true, turn: 0 };
+    this.lastTurn = e.t;
     this.acc = 0;
     this.locked = dir;
     this.lockedAt = e.t;

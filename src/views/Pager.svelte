@@ -48,23 +48,26 @@
 
 <div class="pager" bind:this={root}>
   <div class="track">
-    {#key store.activePage}
+    <!-- Keyed each: a page sliding out keeps its own content (a {#key} block
+         re-read activePage and switched the leaving page too, which broke the
+         layout on fast scrolling). -->
+    {#each [store.activePage] as page (page)}
       <div class="pg" in:pageIn={{ dir: store.pageDir }} out:pageOut={{ dir: store.pageDir }}>
-        {#if store.activePage === 'home'}
+        {#if page === 'home'}
           <Home />
-        {:else if store.activePage === 'reminders'}
+        {:else if page === 'reminders'}
           <Reminders />
-        {:else if store.activePage === 'calendar'}
+        {:else if page === 'calendar'}
           <Calendar />
-        {:else if store.activePage === 'media'}
+        {:else if page === 'media'}
           <Media />
-        {:else if store.activePage === 'timer'}
+        {:else if page === 'timer'}
           <Timer />
         {:else}
           <Speed />
         {/if}
       </div>
-    {/key}
+    {/each}
   </div>
 
   {#if store.pages.length > 1}
