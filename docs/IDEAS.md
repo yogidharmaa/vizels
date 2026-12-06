@@ -62,3 +62,19 @@ setelah sinkron *berhasil penuh*, dan simpan id secara lokal (SQLite) supaya res
 3. Minta hanya yang berubah (`updatedMin` / ETag) supaya respons kecil.
 4. Kalau tetap kurang: ajukan kenaikan kuota lewat tombol Edit quota (setelah verifikasi Google).
 Pengguna mahir bisa memakai client ID sendiri ("Atur Client ID") sehingga tidak berbagi kuota.
+
+## Port ke Linux (dicatat 6 Des 2026, belum dikerjakan)
+
+- UI Svelte, logika Google/cuaca/SQLite/timer/pengingat ikut jalan; updater Tauri mendukung AppImage/.deb.
+- Perlu ditulis ulang: musik (SMTC → MPRIS/D-Bus), token Google (Credential Manager → Secret Service), monitor
+  internet per aplikasi, buka file/folder (`explorer.exe` → `xdg-open`), jalan pintas, autostart, deteksi layar penuh.
+- Tersulit: posisi notch. X11 mudah; Wayland melarang aplikasi biasa menentukan posisi/always-on-top (perlu
+  `layer-shell`: ada di KDE/sway, TIDAK di GNOME).
+- Kendala kerja: Claude tidak bisa membangun/menjalankan Linux di PC Windows ini → build lewat GitHub Actions (runner
+  Ubuntu) + uji di VM/mesin Linux oleh user. Urutan aman: (1) job CI yang hanya mengompilasi, (2) UI tampil di VM,
+  (3) Secret Service, musik, lalu posisi notch. Windows tetap dijaga lewat tes + `cargo check`.
+
+## Catatan kuota (koreksi, 6 Des 2026)
+Halaman Google (quota-pricing): Standard Tier gratis tanpa billing; kenaikan kuota di Standard Tier mungkin TIDAK bisa
+(butuh Scaled Tier = billing, atau pengecualian "penggunaan internal"). Jadi jalan utama = hemat polling, bukan minta
+kenaikan. Detail kuota Tasks ada di halaman kuota terpisah (belum dibaca).

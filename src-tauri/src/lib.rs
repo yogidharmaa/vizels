@@ -108,6 +108,22 @@ fn auto_import_v3(app: AppHandle) {
         });
 }
 
+/// Keeps the Windows "run at login" entry in line with the setting. It is only written when the toggle
+/// changes, so a reinstall / update (or a registration made by another build) could leave it missing or
+/// pointing at an old path; writing it again at startup is cheap and repairs that. Dev builds are skipped
+/// so `tauri dev` never registers its debug executable.
+fn sync_autostart(app: &tauri::AppHandle) {
+    use tauri_plugin_autostart::ManagerExt;
+    if cfg!(debug_assertions) {
+        return;
+    }
+    if app.state::<AppState>().settings().launch_at_login {
+        if let Err(e) = app.autolaunch().enable() {
+            eprintln!("[autostart] {e}");
+        }
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -126,6 +142,7 @@ pub fn run() {
             let state = AppState::init(&handle)?;
             app.manage(state);
             app.manage(updater::Pending::default());
+            sync_autostart(&handle);
 
             notch::init_shortcuts(&handle);
             tray::create(&handle)?;

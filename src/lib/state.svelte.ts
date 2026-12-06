@@ -398,6 +398,7 @@ class Store {
   xray = $state(false);
   /** Weather on Home (null = off, not loaded yet or failed). */
   weather = $state.raw<WeatherNow | null>(null);
+  private wxNameRetries = 0;
   weatherError = $state(false);
   /** In-app update (Settings → Umum → Pembaruan, and the `update` pop-up). */
   update = $state<{ status: UpdateStatus; info: UpdateInfo | null; percent: number; error: string }>({
@@ -2171,6 +2172,13 @@ class Store {
       if (seq !== this.wxSeq) return;
       this.weather = now;
       this.weatherError = false;
+      // The place name couldn't be looked up (network hiccup): try again soon instead of waiting 30 min.
+      if (!now.place && !city && this.wxNameRetries < 4) {
+        this.wxNameRetries++;
+        setTimeout(() => void this.refreshWeather(), 45_000);
+      } else if (now.place) {
+        this.wxNameRetries = 0;
+      }
     } catch {
       // Offline: keep the last reading if there is one.
       if (seq === this.wxSeq) this.weatherError = !this.weather;

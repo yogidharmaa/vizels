@@ -158,7 +158,10 @@ export async function locateAuto(lang: Lang, windows: () => Promise<[number, num
   }
   const lat = roundCoord(pos[0]);
   const lon = roundCoord(pos[1]);
-  const place: Place = { name: await placeName(lat, lon, lang), lat, lon, source };
+  // The name lookup can fail for a moment; keep the name already known for this same spot meanwhile.
+  const prev = load<Place & { at: number }>(AUTO_KEY);
+  const known = prev && prev.lat === lat && prev.lon === lon ? prev.name : '';
+  const place: Place = { name: (await placeName(lat, lon, lang)) || known, lat, lon, source };
   store(AUTO_KEY, { ...place, at: Date.now() });
   return place;
 }

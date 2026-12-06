@@ -56,6 +56,10 @@ Repo: https://github.com/yogidharmaa/vizels (PUBLIK). Rancangan lengkap, keputus
   rotasi widget notch saat musik tanpa lirik (`mediaRotate*`), widget jam baru, padding notch kecil + line-height
   judul (descender tidak terpotong), pilihan Posisi dihapus. Catatan rilis ada di `releaseBody` `release.yml`
   (tertulis tetap per versi → ganti isinya tiap rilis).
+- Belum dirilis (calon 1.0.8): cuaca mencoba ulang nama kota tiap 45 dtk (maks 4×) bila kosong ("Your area"),
+  `sync_autostart` di `lib.rs` menulis ulang entri "Jalankan saat login" tiap startup (build rilis saja), situs `site/`
+  (tombol unduh langsung + teks beranda baru). Ide/backlog internal ada di `docs/IDEAS.md` (notif agenda/tugas dari luar,
+  hemat kuota Google, port Linux). Ganti isi "What's new" di `release.yml` sebelum rilis.
 - Sisa data uji di Google: acara "Rapat event" dan tugas "probe" (hapus manual kalau masih ada).
 
 ## Berikutnya
