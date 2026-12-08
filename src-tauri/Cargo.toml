@@ -1,6 +1,6 @@
 [package]
 name = "vizels"
-version = "1.0.7"
+version = "1.0.8"
 description = "Vizels — notch serbaguna di tepi atas layar Windows (pengingat, agenda, musik, timer, kecepatan internet) by YogiDharma"
 authors = ["YogiDharma"]
 edition = "2021"
