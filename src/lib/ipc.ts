@@ -9,14 +9,19 @@ import type {
   GoogleData,
   GoogleStatus,
   HitRect,
+  IcalData,
+  IcalFeed,
   LyricsData,
   MediaArt,
   NotchInfo,
   Reminder,
   Repeat,
+  ReplyResult,
   ReportMode,
+  RunningApp,
   Settings,
   SpeedSnapshot,
+  SysNotifSnapshot,
   TaskItem,
   TimerMode,
   TimerView,
@@ -51,10 +56,16 @@ export const api = {
   activityAction: (id: string, action: string) => invoke<void>('activity_action', { id, action }),
 
   remindersList: () => invoke<Reminder[]>('reminders_list'),
-  reminderAdd: (title: string, dueAt: number, repeat: Repeat, attachments: AttachmentDraft[]) =>
-    invoke<Reminder>('reminder_add', { title, dueAt, repeat, attachments }),
-  reminderUpdate: (id: number, title: string, dueAt: number, repeat: Repeat, attachments: AttachmentDraft[]) =>
-    invoke<void>('reminder_update', { id, title, dueAt, repeat, attachments }),
+  reminderAdd: (title: string, dueAt: number, repeat: Repeat, attachments: AttachmentDraft[], leads: number[] = []) =>
+    invoke<Reminder>('reminder_add', { title, dueAt, repeat, attachments, leads }),
+  reminderUpdate: (
+    id: number,
+    title: string,
+    dueAt: number,
+    repeat: Repeat,
+    attachments: AttachmentDraft[],
+    leads: number[] = [],
+  ) => invoke<void>('reminder_update', { id, title, dueAt, repeat, attachments, leads }),
   /** Send the reminder to Google Tasks (`on`) or remove its copy there. */
   reminderGoogle: (id: number, on: boolean) => invoke<void>('reminder_google', { id, on }),
   reminderDelete: (id: number) => invoke<void>('reminder_delete', { id }),
@@ -123,6 +134,20 @@ export const api = {
   googleDisconnect: () => invoke<GoogleStatus>('google_disconnect'),
   googleSyncNow: (force: boolean) => invoke<void>('google_sync_now', { force }),
 
+  icalGet: () => invoke<IcalData>('ical_get'),
+  icalAdd: (name: string, url: string, color: string | null = null, reminders: number[] | null = null) =>
+    invoke<IcalFeed>('ical_add', { name, url, color, reminders }),
+  icalUpdate: (
+    id: string,
+    name: string,
+    color: string,
+    enabled: boolean,
+    reminders: number[],
+    url: string | null = null,
+  ) => invoke<IcalFeed>('ical_update', { id, name, color, enabled, reminders, url }),
+  icalRemove: (id: string) => invoke<void>('ical_remove', { id }),
+  icalSyncNow: (force: boolean) => invoke<void>('ical_sync_now', { force }),
+
   mediaControl: (action: MediaAction, value: number | null = null) =>
     invoke<void>('media_control', { action, value }),
   mediaArt: () => invoke<MediaArt>('media_art'),
@@ -134,6 +159,16 @@ export const api = {
   timerReset: () => invoke<TimerView>('timer_reset'),
   timerAdd: (seconds: number) => invoke<TimerView>('timer_add', { seconds }),
   timerSkip: () => invoke<TimerView>('timer_skip'),
+
+  sysnotifGet: () => invoke<SysNotifSnapshot>('sysnotif_get'),
+  sysnotifRequestAccess: () => invoke<SysNotifSnapshot>('sysnotif_request_access'),
+  sysnotifRefresh: () => invoke<void>('sysnotif_refresh'),
+  sysnotifDismiss: (id: number) => invoke<void>('sysnotif_dismiss', { id }),
+  sysnotifClear: () => invoke<void>('sysnotif_clear'),
+  sysnotifApps: (includeBackground = false) => invoke<RunningApp[]>('sysnotif_apps', { includeBackground }),
+  sysnotifFocus: (appKey: string, appName: string) => invoke<boolean>('sysnotif_focus', { appKey, appName }),
+  sysnotifReply: (id: number, appKey: string, sender: string, body: string, text: string) =>
+    invoke<ReplyResult>('sysnotif_reply', { id, appKey, sender, body, text }),
 };
 
 /** Subscribes to a backend event and unwraps its payload. */

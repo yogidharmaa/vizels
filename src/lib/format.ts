@@ -41,6 +41,11 @@ export function fmtClock(ms: number): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+/** `09:00–10:00`, or just `23:59` for point-in-time events (`end <= start`, e.g. Moodle deadlines). */
+export function fmtSpan(start: number, end: number): string {
+  return end > start ? `${fmtClock(start)}–${fmtClock(end)}` : fmtClock(start);
+}
+
 /** `m:ss` for media positions. */
 export function fmtMinSec(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));

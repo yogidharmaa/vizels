@@ -1,7 +1,8 @@
 <script lang="ts">
   // "Up next": the running / soonest event of today with a countdown ring and Join.
   import { store, t } from '../../lib/state.svelte';
-  import { fmtClock } from '../../lib/format';
+  import { fmtSpan } from '../../lib/format';
+  import { eventEnd } from '../../lib/agenda';
   import { evVars } from '../../lib/evcolor';
   import type { CalEvent } from '../../lib/types';
   import Icon from '../../ui/Icon.svelte';
@@ -16,12 +17,17 @@
   const C = 2 * Math.PI * R;
 
   const now = $derived(store.now);
+  const endAt = $derived(eventEnd(ev));
   const live = $derived(ev.start <= now);
   const left = $derived(Math.max(0, ev.start - now));
   const mins = $derived(Math.max(1, Math.ceil(left / 60_000)));
   // Ring = what is left of the hour before the start, or of the event itself while it runs.
   const frac = $derived(
-    live ? Math.max(0, Math.min(1, (ev.end - now) / Math.max(1, ev.end - ev.start))) : Math.min(1, left / 3_600_000),
+    live
+      ? ev.end > ev.start
+        ? Math.max(0, Math.min(1, (ev.end - now) / (ev.end - ev.start)))
+        : 0
+      : Math.min(1, left / 3_600_000),
   );
   const big = $derived(live ? '' : mins < 60 ? String(mins) : String(Math.round(mins / 60)));
   const unit = $derived(live ? t('cal.now') : mins < 60 ? t('cal.unitMin') : t('cal.unitHour'));
@@ -29,7 +35,7 @@
     store.settings.joinButton &&
       !!ev.joinUrl &&
       now >= ev.start - store.settings.joinLeadMinutes * 60_000 &&
-      now < ev.end,
+      now < endAt,
   );
 </script>
 
@@ -47,7 +53,7 @@
     <span class="tag up">{t('cal.upNext')}</span>
     <span class="ttl ellipsis">{ev.title}</span>
     <span class="meta ellipsis num">
-      {fmtClock(ev.start)}–{fmtClock(ev.end)}{#if ev.location && !ev.joinUrl}<span class="loc"><Icon name="pin" size={10} stroke={2.4} />{ev.location}</span>{/if}
+      {fmtSpan(ev.start, ev.end)}{#if ev.location && !ev.joinUrl}<span class="loc"><Icon name="pin" size={10} stroke={2.4} />{ev.location}</span>{:else if ev.category && !ev.joinUrl}<span class="cat">· {ev.category}</span>{/if}
     </span>
   </button>
   {#if join && ev.joinUrl}
@@ -137,6 +143,10 @@
     align-items: center;
     gap: 2px;
     margin-left: 6px;
+    color: var(--muted);
+  }
+  .cat {
+    margin-left: 5px;
     color: var(--muted);
   }
   .join {

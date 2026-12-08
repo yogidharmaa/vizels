@@ -12,6 +12,7 @@ mod audio;
 mod commands;
 mod db;
 mod google;
+mod ical;
 mod lyrics;
 mod media;
 mod notch;
@@ -19,6 +20,7 @@ mod reminders;
 mod settings;
 mod speed;
 mod state;
+mod sysnotif;
 mod timer;
 mod tray;
 mod updater;
@@ -153,7 +155,9 @@ pub fn run() {
             reminders::spawn(handle.clone());
             timer::spawn(handle.clone());
             google::spawn(handle.clone());
+            ical::spawn(handle.clone());
             media::spawn(handle.clone());
+            sysnotif::spawn(handle.clone());
             updater::spawn(handle.clone());
             auto_import_v3(handle);
             Ok(())
@@ -206,6 +210,11 @@ pub fn run() {
             commands::google_connect_cancel,
             commands::google_disconnect,
             commands::google_sync_now,
+            commands::ical_get,
+            commands::ical_add,
+            commands::ical_update,
+            commands::ical_remove,
+            commands::ical_sync_now,
             commands::media_control,
             commands::media_art,
             commands::lyrics_get,
@@ -215,6 +224,14 @@ pub fn run() {
             commands::timer_reset,
             commands::timer_add,
             commands::timer_skip,
+            commands::sysnotif_get,
+            commands::sysnotif_request_access,
+            commands::sysnotif_refresh,
+            commands::sysnotif_dismiss,
+            commands::sysnotif_clear,
+            commands::sysnotif_apps,
+            commands::sysnotif_focus,
+            commands::sysnotif_reply,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Vizels")

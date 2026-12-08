@@ -20,9 +20,11 @@
     SpeedUnit,
   } from '../lib/types';
   import GoogleButton from '../ui/GoogleButton.svelte';
+  import IcalSettings from '../modules/calendar/IcalSettings.svelte';
   import Icon from '../ui/Icon.svelte';
   import IconButton from '../ui/IconButton.svelte';
   import Keycap from '../ui/Keycap.svelte';
+  import LeadEditor from '../ui/LeadEditor.svelte';
   import Segmented from '../ui/Segmented.svelte';
   import Toggle from '../ui/Toggle.svelte';
 
@@ -42,9 +44,10 @@
     speed: 'bolt',
     today: 'data',
   };
-  const ALL_PAGES: PageId[] = ['home', 'reminders', 'calendar', 'media', 'timer', 'speed'];
+  const ALL_PAGES: PageId[] = ['home', 'notifications', 'reminders', 'calendar', 'media', 'timer', 'speed'];
   const PAGE_ICON: Record<PageId, IconName> = {
     home: 'home',
+    notifications: 'inbox',
     reminders: 'bell',
     calendar: 'calendar',
     media: 'music',
@@ -629,10 +632,42 @@
     {:else if tab === 'reminders'}
       <section class="card sec">
         {@render sw('reminderWindowsNotify', t('set.winNotify'), t('set.winNotifyHint'))}
+        {@render sw('reminderLeadPopup', t('set.remLeadPopup'), t('set.remLeadPopupDesc'))}
         <div class="row">
           <span class="t-body lbl">{t('set.snooze')}</span>
           <Segmented options={snoozeOpts} bind:value={store.sform.snoozeMinutes} width={54} mono />
         </div>
+      </section>
+      <div class="grp">{t('set.remLeads')}</div>
+      <section class="card sec rleads">
+        <LeadEditor
+          bind:leads={store.sform.reminderLeads}
+          emptyText={t('form.leadsExact')}
+          hint={t('set.remLeadsDesc')}
+          fullText={t('form.leadsFull')}
+        />
+      </section>
+      <div class="grp">{t('set.sysNotifGroup')}</div>
+      <section class="card sec">
+        {@render sw('sysNotifEnabled', t('set.sysNotif'), t('set.sysNotifDesc'))}
+        {#if store.sform.sysNotifEnabled}
+          {@render sw('sysNotifPopup', t('set.sysNotifPopup'), t('set.sysNotifPopupDesc'))}
+          {#if store.sform.sysNotifPopup}
+            {@render sw('sysNotifAllPopup', t('set.sysNotifAll'), t('set.sysNotifAllDesc'))}
+          {/if}
+          <div class="row">
+            <span class="t-small dimtxt">{t('sn.appsHint')}</span>
+            <button
+              type="button"
+              class="btn"
+              onclick={() => {
+                store.openExpanded('notifications');
+              }}
+            >
+              <Icon name="star" size={12} />{t('set.sysNotifManage')}
+            </button>
+          </div>
+        {/if}
       </section>
       <div class="grp">{t('set.pomodoro')}</div>
       <section class="card sec">
@@ -657,6 +692,8 @@
         {@render sw('showPastEvents', t('set.pastEvents'), t('set.pastEventsDesc'))}
         {@render sw('showHolidays', t('set.holidays'), t('set.holidaysDesc'))}
       </section>
+
+      <IcalSettings />
 
       {#if g.connected && pickable.length > 1}
         <div class="grp">{t('set.calendars')}</div>
@@ -836,6 +873,9 @@
   .sec {
     flex: none;
     padding: 2px 12px;
+  }
+  .sec.rleads {
+    padding: 9px 12px;
   }
   .grp {
     flex: none;

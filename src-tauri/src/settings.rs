@@ -4,7 +4,15 @@ use serde::{Deserialize, Serialize};
 
 pub const SPEED_UNITS: [&str; 4] = ["KB/s", "MB/s", "Kbps", "Mbps"];
 /// Dot-scroll pages, in their default order.
-pub const PAGES: [&str; 6] = ["home", "reminders", "calendar", "media", "timer", "speed"];
+pub const PAGES: [&str; 7] = [
+    "home",
+    "notifications",
+    "reminders",
+    "calendar",
+    "media",
+    "timer",
+    "speed",
+];
 const FACE_LEFT: [&str; 4] = ["clockDate", "clock", "speed", "today"];
 const FACE_RIGHT: [&str; 4] = ["next", "speed", "today", "none"];
 const LYRICS_SOURCES: [&str; 3] = ["both", "lrclib", "local"];
@@ -61,6 +69,10 @@ pub struct Settings {
 
     // Reminders & timer
     pub reminder_windows_notify: bool,
+    /// Default advance reminders (minutes before due) prefilled on new local reminders.
+    pub reminder_leads: Vec<i64>,
+    /// Pop the notch open when an advance reminder fires (off = peek quietly in resting notch).
+    pub reminder_lead_popup: bool,
     pub snooze_minutes: u32,
     pub pomodoro_focus: u32,
     pub pomodoro_break: u32,
@@ -101,6 +113,15 @@ pub struct Settings {
     pub media_rotate_hold_sec: u32,
     /// Widgets in rotation order (`song` is always in it).
     pub media_rotate_items: Vec<String>,
+
+    // Windows system notifications (other apps via UserNotificationListener)
+    pub sys_notif_enabled: bool,
+    /// Pop the notch open when a matching Windows notification arrives.
+    pub sys_notif_popup: bool,
+    /// Pop up for every app instead of only those marked Important.
+    pub sys_notif_all_popup: bool,
+    /// Normalised app keys marked Important (e.g. `whatsapp`, `discord`, `chrome`).
+    pub sys_notif_apps: Vec<String>,
 }
 
 impl Default for Settings {
@@ -134,6 +155,8 @@ impl Default for Settings {
             up_warn_unit: "MB/s".into(),
 
             reminder_windows_notify: true,
+            reminder_leads: Vec::new(),
+            reminder_lead_popup: true,
             snooze_minutes: 10,
             pomodoro_focus: 25,
             pomodoro_break: 5,
@@ -163,6 +186,11 @@ impl Default for Settings {
             media_rotate_sec: 30,
             media_rotate_hold_sec: 6,
             media_rotate_items: AMBIENT_DEFAULT.iter().map(|p| p.to_string()).collect(),
+
+            sys_notif_enabled: true,
+            sys_notif_popup: true,
+            sys_notif_all_popup: false,
+            sys_notif_apps: Vec::new(),
         }
     }
 }
@@ -220,6 +248,10 @@ impl Settings {
         self.shortcut_quick = self.shortcut_quick.trim().chars().take(40).collect();
         self.weather_city = self.weather_city.trim().chars().take(60).collect();
         self.snooze_minutes = self.snooze_minutes.clamp(1, 240);
+        self.reminder_leads.retain(|m| *m >= 1 && *m <= 40_320);
+        self.reminder_leads.sort_unstable();
+        self.reminder_leads.dedup();
+        self.reminder_leads.truncate(5);
         self.pomodoro_focus = self.pomodoro_focus.clamp(5, 120);
         self.pomodoro_break = self.pomodoro_break.clamp(1, 60);
         self.pomodoro_long_break = self.pomodoro_long_break.clamp(1, 90);
@@ -232,6 +264,21 @@ impl Settings {
         self.lyrics_folder = self.lyrics_folder.trim().to_string();
         self.calendar_ids.retain(|c| !c.trim().is_empty());
         self.calendar_ids.dedup();
+        let mut apps: Vec<String> = Vec::new();
+        for raw in &self.sys_notif_apps {
+            let k: String = raw
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(48)
+                .collect();
+            if !k.is_empty() && k != "vizels" && !apps.contains(&k) {
+                apps.push(k);
+            }
+        }
+        apps.truncate(80);
+        self.sys_notif_apps = apps;
         self
     }
 

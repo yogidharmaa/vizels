@@ -40,3 +40,32 @@ export function addLead(list: readonly number[], min: number): number[] {
 export function removeLead(list: readonly number[], min: number): number[] {
   return list.filter((m) => m !== min);
 }
+
+/** Compact badge label: `10m`, `1j`/`1h`, `2h`/`2d`, `1mg`/`1w`. */
+export function shortLead(min: number, lang: 'id' | 'en'): string {
+  const { n, unit } = splitLead(min);
+  const u =
+    lang === 'id'
+      ? { min: 'm', hour: 'j', day: 'h', week: 'mg' }[unit]
+      : { min: 'm', hour: 'h', day: 'd', week: 'w' }[unit];
+  return `${n}${u}`;
+}
+
+/**
+ * Largest advance reminder (minutes) valid for a reminder due at `dueMs`.
+ * - One-off (`none`): strictly shorter than time remaining (`dueMs - nowMs`),
+ *   so due in 5m 00s → max 4 min; due in 5m 30s → max 5 min; <= 1m → 0 (none allowed).
+ * - Repeating: bounded by one cycle minus 1 min (`daily`/`weekdays` → 1439, `weekly` → 10079).
+ */
+export function maxLeadFor(dueMs: number, nowMs: number, repeat: 'none' | 'daily' | 'weekly' | 'weekdays'): number {
+  if (repeat === 'daily' || repeat === 'weekdays') return 1_439;
+  if (repeat === 'weekly') return 10_079;
+  const left = dueMs - nowMs;
+  if (left <= 60_000) return 0;
+  return Math.min(MAX_LEAD_MIN, Math.ceil(left / 60_000) - 1);
+}
+
+/** Leads that exceed `maxMin` (cannot fire before the reminder is due). */
+export function invalidLeads(leads: readonly number[], maxMin: number): number[] {
+  return leads.filter((m) => m > maxMin);
+}

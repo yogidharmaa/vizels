@@ -18,6 +18,9 @@
       <Icon name="gear" size={13} />{t('cal.openSettings')}
     </button>
   {/if}
+  <button type="button" class="pill ical-btn" onclick={() => store.enterSettings('calendar')}>
+    <Icon name="link" size={11} stroke={2.3} />{t('cal.addIcal')}
+  </button>
 </div>
 
 <style>
@@ -33,5 +36,8 @@
     max-width: 320px;
     color: var(--txt2);
     margin-bottom: 4px;
+  }
+  .ical-btn {
+    margin-top: 2px;
   }
 </style>

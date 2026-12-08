@@ -7,7 +7,7 @@ export type Anchor = 'top' | 'bottom';
 export type Shape = 'notch' | 'pill';
 export type ReportMode = 'daily' | 'weekly' | 'monthly';
 /** Dot-scroll pages of the expanded notch. */
-export type PageId = 'home' | 'reminders' | 'calendar' | 'media' | 'timer' | 'speed';
+export type PageId = 'home' | 'notifications' | 'reminders' | 'calendar' | 'media' | 'timer' | 'speed';
 /** What the resting notch rotates through while a song plays without a lyric line. */
 export type AmbientId = 'song' | 'clock' | 'agenda' | 'weather' | 'speed' | 'today';
 export type Position = 'top' | 'top-float' | 'top-right' | 'bottom' | 'free';
@@ -57,6 +57,8 @@ export interface Settings {
   upWarnUnit: SpeedUnit;
 
   reminderWindowsNotify: boolean;
+  reminderLeads: number[];
+  reminderLeadPopup: boolean;
   snoozeMinutes: number;
   pomodoroFocus: number;
   pomodoroBreak: number;
@@ -86,6 +88,11 @@ export interface Settings {
   mediaRotateSec: number;
   mediaRotateHoldSec: number;
   mediaRotateItems: AmbientId[];
+
+  sysNotifEnabled: boolean;
+  sysNotifPopup: boolean;
+  sysNotifAllPopup: boolean;
+  sysNotifApps: string[];
 }
 
 export interface SpeedTick {
@@ -128,7 +135,7 @@ export type ActivitySlot = 'primary' | 'none';
 
 export interface Activity {
   id: string;
-  source: 'speed' | 'reminder' | 'calendar' | 'tasks' | 'media' | 'timer' | 'system' | 'update';
+  source: 'speed' | 'reminder' | 'calendar' | 'tasks' | 'media' | 'timer' | 'system' | 'update' | 'sysnotif';
   kind: string;
   title: string;
   subtitle: string | null;
@@ -181,6 +188,8 @@ export interface Reminder {
   /** Google Tasks copy (set while "send to Google Tasks" is on). */
   gtaskId?: string | null;
   gtaskList?: string | null;
+  /** Advance reminders (minutes before `dueAt`), sorted unique, at most 5. */
+  leads?: number[];
 }
 
 export interface GoogleStatus {
@@ -200,6 +209,8 @@ export interface CalEvent {
   end: number;
   allDay: boolean;
   location: string | null;
+  /** Optional label such as a course code from iCal `CATEGORIES`. */
+  category?: string | null;
   link: string | null;
   joinUrl: string | null;
   joinKind: string | null;
@@ -244,6 +255,62 @@ export interface GoogleData {
   tasks: TaskItem[];
   calendars: CalendarInfo[];
   taskLists: TaskListInfo[];
+}
+
+export interface IcalFeed {
+  id: string;
+  name: string;
+  host: string;
+  color: string;
+  enabled: boolean;
+  /** Custom pop-up reminders in minutes before start (empty = silent unless Join applies). */
+  reminders: number[];
+  lastSync: number | null;
+  eventCount: number;
+  error: string | null;
+}
+
+export interface IcalData {
+  feeds: IcalFeed[];
+  events: CalEvent[];
+  lastSync: number | null;
+}
+
+export interface SysNotifItem {
+  id: number;
+  appKey: string;
+  appId: string;
+  appName: string;
+  title: string;
+  body: string;
+  createdAt: number;
+  icon: string | null;
+  important: boolean;
+  running: boolean;
+}
+
+export interface SysNotifSnapshot {
+  access: 'allowed' | 'denied' | 'unspecified' | 'unsupported' | 'error' | string;
+  items: SysNotifItem[];
+  error: string | null;
+}
+
+export interface RunningApp {
+  key: string;
+  name: string;
+  exe: string;
+  hasWindow: boolean;
+  running: boolean;
+  notifCount: number;
+  important: boolean;
+  icon: string | null;
+}
+
+export interface ReplyResult {
+  ok: boolean;
+  method: 'toast' | 'action_center' | 'fallback' | string;
+  copied: boolean;
+  reason: string | null;
 }
 
 export interface NotchInfo {

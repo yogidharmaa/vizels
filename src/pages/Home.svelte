@@ -3,8 +3,8 @@
   // Join for meetings), recent notifications, the running timer and a mini
   // player — like a phone's lock screen.
   import { store, t } from '../lib/state.svelte';
-  import { fmtClock, fmtTimer, startOfDay } from '../lib/format';
-  import { addDays, nextEvent } from '../lib/agenda';
+  import { fmtClock, fmtSpan, fmtTimer, startOfDay } from '../lib/format';
+  import { addDays, eventEnd, nextEvent } from '../lib/agenda';
   import { evVars } from '../lib/evcolor';
   import { fmtDue, fmtDuration, fmtLongDate, fmtWhen, googleErrorText } from '../lib/i18n';
   import type { IconName } from '../lib/icons';
@@ -34,13 +34,18 @@
   }
   // Up next + notifications share ONE scroll area in the middle. Header, clock, timer and
   // player never shrink, so however much is going on, nothing gets pushed out of the notch.
+  const NEXT_CAP = 3;
   const items = $derived(store.nextItems);
+  let showAllNext = $state(false);
+  const shownItems = $derived(showAllNext ? items : items.slice(0, NEXT_CAP));
+  const hiddenNext = $derived(Math.max(0, items.length - NEXT_CAP));
 
   // Agenda quick access, merged into the date: what is left of today, one tap to the Agenda page.
-  const agendaOn = $derived(store.google.connected && store.settings.calendarEnabled);
+  const hasAgenda = $derived(store.google.connected || store.hasIcal);
+  const agendaOn = $derived(hasAgenda && store.settings.calendarEnabled);
   const todayEvents = $derived.by(() => {
     const end = addDays(startOfDay(store.now), 1);
-    return store.gdata.events.filter((e) => !e.holiday && e.end > store.now && e.start < end);
+    return store.allEvents.filter((e) => !e.holiday && eventEnd(e) > store.now && e.start < end);
   });
   const upNext = $derived(nextEvent(todayEvents, store.now));
   const agendaText = $derived.by(() => {
@@ -50,6 +55,15 @@
     return `${n} · ${upNext.start <= store.now ? t('home.agendaNow') : t('home.agendaNext', { t: fmtClock(upNext.start) })}`;
   });
   const agendaDots = $derived(todayEvents.slice(0, 3).map((e) => e.color ?? 'var(--blue-rim)'));
+
+  // System notification quick pill right under the agenda pill: 1 tap to the Notifications page.
+  const notifOn = $derived(store.settings.sysNotifEnabled);
+  const snAllowed = $derived(store.sysnotif.access === 'allowed');
+  const snCount = $derived(snAllowed ? store.sysnotif.items.length : 0);
+  const snImpCount = $derived(snAllowed ? store.sysnotif.items.filter((i) => i.important).length : 0);
+  const notifText = $derived(
+    !snAllowed ? t('home.notifLocked') : snCount === 0 ? t('home.notifNone') : t('home.notifN', { n: snCount }),
+  );
 
   /** Straight into the Google sign-in; without a client ID (own build) Settings explains. */
   function connectFromHome() {
@@ -65,6 +79,7 @@
     speed: 'bolt',
     google: 'google',
     media: 'music',
+    sysnotif: 'inbox',
   };
 
   function ago(at: number): string {
@@ -78,7 +93,7 @@
   function meta(i: (typeof items)[number]): string {
     const now = store.now;
     if (i.kind === 'reminder') return `${t('home.reminder')} · ${fmtDue(store.lang, i.at, now)}`;
-    const span = `${fmtClock(i.at)}–${fmtClock(i.end ?? i.at)}`;
+    const span = fmtSpan(i.at, i.end ?? i.at);
     if (i.at <= now) return `${t('home.event')} · ${t('cal.now')} · ${span}`;
     const left = i.at - now;
     const rel = left < 6 * 3_600_000 ? ` · ${t('rem.in', { d: fmtDuration(store.lang, left) })}` : '';
@@ -87,7 +102,9 @@
 
   /** Join shows from a few minutes before until the end. */
   const canJoin = (i: (typeof items)[number]) =>
-    !!i.joinUrl && store.now >= i.at - store.settings.joinLeadMinutes * 60_000 && store.now < (i.end ?? i.at);
+    !!i.joinUrl &&
+    store.now >= i.at - store.settings.joinLeadMinutes * 60_000 &&
+    store.now < Math.max(i.end ?? i.at, i.at + 60_000);
 </script>
 
 <div class="page">
@@ -107,7 +124,7 @@
       {long.weekday}<br />{long.date}
       {#if agendaOn}
         <button type="button" class="agp" title={t('home.agendaOpen')} aria-label="{t('home.agendaOpen')}: {agendaText}" onclick={() => store.goPage('calendar')}>
-          <GCal size={12} />
+          {#if store.google.connected}<GCal size={12} />{:else}<Icon name="calendar" size={12} stroke={2.3} />{/if}
           <span class="num">{agendaText}</span>
           {#if agendaDots.length}
             <span class="agd" aria-hidden="true">{#each agendaDots as c, i (i)}<i style:background={c}></i>{/each}</span>
@@ -134,6 +151,24 @@
           {/if}
         </span>
       {/if}
+      {#if notifOn}
+        <button
+          type="button"
+          class="agp np"
+          class:has={snCount > 0 && snImpCount === 0}
+          class:imp={snImpCount > 0}
+          title={t('home.notifOpen')}
+          aria-label="{t('home.notifOpen')}: {notifText}{snImpCount > 0 ? ` · ★ ${snImpCount}` : ''}"
+          onclick={() => store.goPage('notifications')}
+        >
+          <Icon name="inbox" size={11} stroke={2.3} />
+          <span class="num">{notifText}</span>
+          {#if snImpCount > 0}
+            <span class="npstar num">· <Icon name="starFill" size={9} />{snImpCount}</span>
+          {/if}
+          <Icon name="chevron" size={10} stroke={2.6} />
+        </button>
+      {/if}
       {#if w}
         <span
           class="wx"
@@ -151,8 +186,15 @@
 
   <div class="mid scroll">
   <div class="sec">
-    <span class="tag">{t('home.next')}</span>
-    {#each items as i (i.key)}
+    <span class="sh">
+      <span class="tag">{t('home.next')}{#if hiddenNext > 0} · <span class="num">{items.length}</span>{/if}</span>
+      {#if hiddenNext > 0 && showAllNext}
+        <button type="button" class="clear more-top" onclick={() => (showAllNext = false)}>
+          {t('cal.less')}
+        </button>
+      {/if}
+    </span>
+    {#each shownItems as i (i.key)}
       <div class="item">
         <button
           type="button"
@@ -180,13 +222,25 @@
     {:else}
       <div class="none t-small">{t('home.nothing')}</div>
     {/each}
+    {#if hiddenNext > 0 && !showAllNext}
+      <button type="button" class="more-pill" onclick={() => (showAllNext = true)}>
+        {t('cal.more', { n: hiddenNext })}
+      </button>
+    {/if}
   </div>
 
   {#if notices.length}
     <div class="sec">
       <span class="sh" out:fade|global={{ duration: 160, delay: clearing ? Math.max(0, clearCount - 1) * STAGGER + 260 : 0 }}>
         <span class="tag">{t('notif.title')}</span>
-        <button type="button" class="clear" onclick={clearAll}>{t('notif.clear')}</button>
+        <span class="sh-acts">
+          {#if notifOn}
+            <button type="button" class="clear seeall" onclick={() => store.goPage('notifications')}>
+              {t('home.notifAll')}<Icon name="chevron" size={9} stroke={2.6} />
+            </button>
+          {/if}
+          <button type="button" class="clear" onclick={clearAll}>{t('notif.clear')}</button>
+        </span>
       </span>
       {#each notices as n, i (n.id)}
         <div class="item" out:noticeOut|global={{ delay: clearing ? i * STAGGER : 0 }}>
@@ -249,7 +303,7 @@
 <style>
   .clock {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
     padding: 0 2px;
   }
@@ -316,13 +370,45 @@
     opacity: 0.75;
     cursor: default;
   }
+  .agp.np {
+    margin-top: 4px;
+    background: rgba(255, 255, 255, 0.055);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+    color: var(--txt2);
+  }
+  .agp.np:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: var(--txt);
+  }
+  .agp.np.has {
+    background: rgba(56, 189, 248, 0.12);
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.28);
+    color: #bae6fd;
+  }
+  .agp.np.has:hover {
+    background: rgba(56, 189, 248, 0.21);
+  }
+  .agp.np.imp {
+    background: rgba(250, 204, 21, 0.13);
+    box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.34);
+    color: #fde68a;
+  }
+  .agp.np.imp:hover {
+    background: rgba(250, 204, 21, 0.22);
+  }
+  .npstar {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--yel);
+  }
   .agp:hover {
     background: rgba(45, 212, 191, 0.2);
   }
   .agp:active {
     transform: scale(0.97);
   }
-  .agp :global(svg:last-child) {
+  .agp > :global(svg:last-child) {
     color: var(--muted);
   }
   .agd {
@@ -508,6 +594,11 @@
     align-items: center;
     justify-content: space-between;
   }
+  .sh-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
   .clear {
     padding: 2px 4px;
     font: 500 11px/1 var(--font);
@@ -515,6 +606,39 @@
   }
   .clear:hover {
     color: var(--txt2);
+  }
+  .seeall {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--teal);
+  }
+  .seeall:hover {
+    color: #99f6e4;
+  }
+  .more-top {
+    color: var(--txt2);
+  }
+  .more-top:hover {
+    color: var(--txt);
+  }
+  .more-pill {
+    align-self: flex-start;
+    height: 22px;
+    margin-top: 1px;
+    padding: 0 10px;
+    border-radius: 11px;
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    font: 600 11px/1 var(--font);
+    color: var(--txt2);
+    transition:
+      background 0.14s,
+      color 0.14s;
+  }
+  .more-pill:hover {
+    background: var(--surface-hi);
+    color: var(--txt);
   }
   .nrow {
     align-items: center;
@@ -540,7 +664,8 @@
     background: var(--ev-halo, #0b2233);
     color: var(--ev-fg, var(--blue-rim));
   }
-  .ni.timer {
+  .ni.timer,
+  .ni.sysnotif {
     background: var(--teal-fill);
     color: var(--teal);
   }

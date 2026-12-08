@@ -74,7 +74,10 @@ pub struct CalEvent {
     pub end: i64,
     pub all_day: bool,
     pub location: Option<String>,
-    /// Event page in Google Calendar.
+    /// Optional label such as a course code from iCal `CATEGORIES`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Event page in Google Calendar (or campus LMS for iCal).
     pub link: Option<String>,
     /// Online meeting (Meet / Zoom / Teams / Webex), https only.
     pub join_url: Option<String>,
@@ -723,7 +726,11 @@ pub async fn disconnect(app: AppHandle) -> Result<GoogleStatus, String> {
         if let Ok(conn) = st.db.lock() {
             let _ = db::kv_delete(&conn, "google_email");
         }
-        st.bus.remove_prefix("cal:");
+        for a in st.bus.snapshot() {
+            if a.id.starts_with("cal:") && !a.id.starts_with("cal:ical:") {
+                st.bus.remove(&a.id);
+            }
+        }
         st.bus.remove("google:reauth");
     }
     emit_status(&app);
@@ -1098,7 +1105,7 @@ const MAX_EVENT_REMINDERS: usize = 5;
 const MAX_REMINDER_MINUTES: i64 = 40_320;
 
 /// `#RRGGBB` in any case → upper-case `#RRGGBB`; anything else → None.
-fn clean_hex(c: &str) -> Option<String> {
+pub(crate) fn clean_hex(c: &str) -> Option<String> {
     let c = c.trim();
     let digits = c.strip_prefix('#')?;
     if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1141,7 +1148,7 @@ fn color_of_id(id: &str) -> Option<String> {
 }
 
 /// Pop-up reminders to send: sorted, unique, 1 min … 4 weeks, at most 5.
-fn clean_reminders(list: &[i64]) -> Vec<i64> {
+pub(crate) fn clean_reminders(list: &[i64]) -> Vec<i64> {
     let mut v: Vec<i64> = list
         .iter()
         .copied()
@@ -1336,7 +1343,7 @@ pub fn join_kind(url: &str) -> Option<&'static str> {
 }
 
 /// First meeting link in free text (location / description).
-fn find_join_url(text: &str) -> Option<String> {
+pub(crate) fn find_join_url(text: &str) -> Option<String> {
     for (i, _) in text.match_indices("https://") {
         let tail = &text[i..];
         let end = tail
@@ -1498,6 +1505,7 @@ async fn fetch_events_of(
             end: end.0,
             all_day: start.1,
             location: ev.location.clone(),
+            category: None,
             link: ev.html_link.clone(),
             join_url: join.as_ref().map(|(u, _)| u.clone()),
             join_kind: join.map(|(_, k)| k.to_string()),
@@ -1859,7 +1867,9 @@ pub fn spawn(app: AppHandle) {
             let now = util::now_ms();
             if now - last > 45_000 {
                 // The PC slept (or the clock jumped): refresh right away.
-                app.state::<AppState>().google_wake.notify_one();
+                let st = app.state::<AppState>();
+                st.google_wake.notify_one();
+                st.ical_wake.notify_one();
             }
             last = now;
         }
@@ -1893,18 +1903,27 @@ fn starts_in_text(en: bool, ms: i64) -> String {
     }
 }
 
-/// Turns cached events into notch activities. Each event pops up at its own
-/// Google reminders (or the lead from Settings) and when it starts; events
-/// with a meeting link offer "Join" from a few minutes before until they end.
-fn check_calendar_alerts(app: &AppHandle) {
+/// Turns cached events (Google + subscribed iCal feeds) into notch activities.
+/// Each event pops up at its own reminders (or the lead from Settings) and when
+/// it starts; events with a meeting link offer "Join" from a few minutes before
+/// until they end.
+pub(crate) fn check_calendar_alerts(app: &AppHandle) {
     let st = app.state::<AppState>();
     let s = st.settings();
     let now = util::now_ms();
     let join_lead = i64::from(s.join_lead_minutes) * 60_000;
-    let (events, dismissed) = match st.google.lock() {
-        Ok(g) if g.connected => (g.events.clone(), g.dismissed.clone()),
-        _ => (Vec::new(), HashSet::new()),
+    let (mut events, dismissed) = match st.google.lock() {
+        Ok(g) => (
+            if g.connected {
+                g.events.clone()
+            } else {
+                Vec::new()
+            },
+            g.dismissed.clone(),
+        ),
+        Err(_) => (Vec::new(), HashSet::new()),
     };
+    events.extend(crate::ical::active_events(app));
     let quiet = st
         .notch
         .lock()
@@ -1914,14 +1933,23 @@ fn check_calendar_alerts(app: &AppHandle) {
     let mut active: HashSet<String> = HashSet::new();
     let mut to_notify: Vec<(String, String, i64)> = Vec::new();
     if s.calendar_enabled {
-        for ev in events.iter().filter(|e| !e.all_day) {
+        for ev in events.iter().filter(|e| !e.all_day && !e.holiday) {
             let id = format!("cal:{}", ev.id);
             if dismissed.contains(&id) {
                 continue;
             }
-            let max_lead = ev.reminders.iter().copied().max().unwrap_or(0) * 60_000;
+            let is_ical = ev.calendar_id.starts_with("ical:");
             let join = s.join_button && ev.join_url.is_some();
-            let mut from = ev.start - max_lead;
+            // Muted iCal feed (user cleared all reminders): stay quiet unless a meeting Join applies.
+            if is_ical && ev.reminders.is_empty() && !join {
+                continue;
+            }
+            let max_lead = ev.reminders.iter().copied().max().unwrap_or(0) * 60_000;
+            let mut from = if is_ical && ev.reminders.is_empty() {
+                ev.start - join_lead
+            } else {
+                ev.start - max_lead
+            };
             if join {
                 from = from.min(ev.start - join_lead);
             }
@@ -1935,7 +1963,9 @@ fn check_calendar_alerts(app: &AppHandle) {
             }
             let started = now >= ev.start;
             // The latest reminder point that has passed (e.g. `r10`), or `start`.
-            let stage = if started {
+            let stage = if is_ical && ev.reminders.is_empty() {
+                "join".to_string()
+            } else if started {
                 "start".to_string()
             } else {
                 ev.reminders
@@ -1961,7 +1991,7 @@ fn check_calendar_alerts(app: &AppHandle) {
             a.popup_key = stage.clone();
             a.starts_at = Some(ev.start);
             a.ends_at = Some(ev.end);
-            a.subtitle = ev.location.clone();
+            a.subtitle = ev.location.clone().or_else(|| ev.category.clone());
             let mut actions: Vec<String> = Vec::new();
             if can_join {
                 actions.push("join".into());
@@ -1975,6 +2005,8 @@ fn check_calendar_alerts(app: &AppHandle) {
                 "eventId": ev.id,
                 "link": ev.link,
                 "location": ev.location,
+                "category": ev.category,
+                "source": if is_ical { "ical" } else { "google" },
                 "joinUrl": if join { ev.join_url.clone() } else { None },
                 "joinKind": ev.join_kind,
                 "color": ev.color,

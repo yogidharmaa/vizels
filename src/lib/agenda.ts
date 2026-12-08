@@ -105,11 +105,16 @@ export function mergeEvents(base: CalEvent[], extra: CalEvent[]): CalEvent[] {
   return out;
 }
 
+/** Effective end timestamp: point events (`end <= start`, e.g. Moodle deadlines) stay active for 1 min. */
+export function eventEnd(ev: Pick<CalEvent, 'start' | 'end' | 'allDay'>): number {
+  return !ev.allDay && ev.end <= ev.start ? ev.start + 60_000 : ev.end;
+}
+
 /** The next event worth a hero card: running now, else the soonest timed one still to come. */
 export function nextEvent(events: CalEvent[], now: number): CalEvent | null {
   let best: CalEvent | null = null;
   for (const e of events) {
-    if (e.allDay || e.holiday || e.end <= now) continue;
+    if (e.allDay || e.holiday || eventEnd(e) <= now) continue;
     if (!best || e.start < best.start) best = e;
   }
   return best;

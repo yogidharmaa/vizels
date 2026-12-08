@@ -6,6 +6,7 @@
   import { WheelPager } from '../lib/wheel';
   import Icon from '../ui/Icon.svelte';
   import Home from '../pages/Home.svelte';
+  import Notifications from '../pages/Notifications.svelte';
   import Reminders from '../pages/Reminders.svelte';
   import Calendar from '../pages/Calendar.svelte';
   import Media from '../pages/Media.svelte';
@@ -70,6 +71,8 @@
       <div class="pg" in:pageIn={{ dir: store.pageDir }} out:pageOut={{ dir: store.pageDir }}>
         {#if page === 'home'}
           <Home />
+        {:else if page === 'notifications'}
+          <Notifications />
         {:else if page === 'reminders'}
           <Reminders />
         {:else if page === 'calendar'}

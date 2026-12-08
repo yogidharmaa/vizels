@@ -11,6 +11,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::activity::Activity;
 use crate::attachments::{self, Attachment, AttachmentDraft};
 use crate::google::{self, GoogleData, GoogleStatus};
+use crate::ical::{self, IcalData, IcalFeed};
 use crate::lyrics::{self, LyricsPayload};
 use crate::media::{self, MediaArt};
 use crate::notch::{self, HitRect, NotchInfo};
@@ -18,6 +19,7 @@ use crate::reminders::{self, Reminder};
 use crate::settings::Settings;
 use crate::speed::{self, SpeedSnapshot, UsageReport};
 use crate::state::AppState;
+use crate::sysnotif::{self, ReplyResult, RunningApp, SysNotifSnapshot};
 use crate::timer::{self, TimerView};
 use crate::{db, updater, util, win};
 
@@ -73,7 +75,10 @@ pub fn app_quit(app: AppHandle) {
 #[tauri::command]
 pub fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     /// Windows Settings pages the UI may open (nothing else outside the web).
-    const SETTINGS_PAGES: [&str; 1] = ["ms-settings:privacy-location"];
+    const SETTINGS_PAGES: [&str; 2] = [
+        "ms-settings:privacy-location",
+        "ms-settings:privacy-notifications",
+    ];
     if !(url.starts_with("https://") || url.starts_with("http://") || SETTINGS_PAGES.contains(&url.as_str())) {
         return Err("bad_url".into());
     }
@@ -138,6 +143,13 @@ pub fn settings_save(
     if !new.calendar_enabled {
         state.bus.remove_prefix("cal:");
     }
+    if new.calendar_enabled != old.calendar_enabled {
+        ical::emit_data(&app);
+        if new.calendar_enabled {
+            state.ical_wake.notify_one();
+            google::check_calendar_alerts(&app);
+        }
+    }
     if !new.media_enabled {
         state.bus.remove("media");
     }
@@ -148,6 +160,16 @@ pub fn settings_save(
         || new.media_enabled != old.media_enabled;
     if lyrics_changed {
         lyrics::refresh(&app);
+    }
+    if new.reminder_lead_popup != old.reminder_lead_popup {
+        state.reminders_wake.notify_one();
+    }
+    let sysnotif_changed = new.sys_notif_enabled != old.sys_notif_enabled
+        || new.sys_notif_popup != old.sys_notif_popup
+        || new.sys_notif_all_popup != old.sys_notif_all_popup
+        || new.sys_notif_apps != old.sys_notif_apps;
+    if sysnotif_changed {
+        sysnotif::retag(&app);
     }
     let _ = app.emit("settings:changed", &new);
     google::emit_status(&app);
@@ -216,6 +238,16 @@ pub fn activities_get(state: State<'_, AppState>) -> Vec<Activity> {
 
 #[tauri::command]
 pub async fn activity_action(app: AppHandle, id: String, action: String) -> Result<(), String> {
+    if let Some(rest) = id.strip_prefix("reminder-lead:") {
+        let rid: i64 = rest.parse().map_err(util::err)?;
+        return match action.as_str() {
+            "done" => reminders::complete(&app, rid),
+            _ => {
+                reminders::dismiss_lead(&app, rid);
+                Ok(())
+            }
+        };
+    }
     if let Some(rest) = id.strip_prefix("reminder:") {
         let rid: i64 = rest.parse().map_err(util::err)?;
         return match action.as_str() {
@@ -244,6 +276,9 @@ pub async fn activity_action(app: AppHandle, id: String, action: String) -> Resu
             .await
             .map_err(util::err)?;
     }
+    if id.starts_with("sysnotif:") {
+        return sysnotif::act(&app, &id, &action);
+    }
     // Speed alerts, Google re-auth notice, …: dismissing just removes them.
     app.state::<AppState>().bus.remove(&id);
     Ok(())
@@ -263,8 +298,16 @@ pub fn reminder_add(
     due_at: i64,
     repeat: String,
     attachments: Vec<AttachmentDraft>,
+    leads: Option<Vec<i64>>,
 ) -> Result<Reminder, String> {
-    reminders::add(&app, &title, due_at, &repeat, &attachments)
+    reminders::add(
+        &app,
+        &title,
+        due_at,
+        &repeat,
+        &attachments,
+        leads.as_deref().unwrap_or(&[]),
+    )
 }
 
 #[tauri::command]
@@ -275,8 +318,17 @@ pub fn reminder_update(
     due_at: i64,
     repeat: String,
     attachments: Vec<AttachmentDraft>,
+    leads: Option<Vec<i64>>,
 ) -> Result<(), String> {
-    reminders::update(&app, id, &title, due_at, &repeat, &attachments)
+    reminders::update(
+        &app,
+        id,
+        &title,
+        due_at,
+        &repeat,
+        &attachments,
+        leads.as_deref().unwrap_or(&[]),
+    )
 }
 
 /// Form: send the reminder to Google Tasks (`on`) or take it back out.
@@ -522,6 +574,47 @@ pub fn google_sync_now(app: AppHandle, force: bool) {
     google::sync_now(&app, force);
 }
 
+// ------------------------------------------------------------------ ical
+
+#[tauri::command]
+pub fn ical_get(app: AppHandle) -> IcalData {
+    ical::data(&app)
+}
+
+#[tauri::command]
+pub async fn ical_add(
+    app: AppHandle,
+    name: String,
+    url: String,
+    color: Option<String>,
+    reminders: Option<Vec<i64>>,
+) -> Result<IcalFeed, String> {
+    ical::add_feed(&app, &name, &url, color.as_deref(), reminders.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn ical_update(
+    app: AppHandle,
+    id: String,
+    name: String,
+    color: String,
+    enabled: bool,
+    reminders: Vec<i64>,
+    url: Option<String>,
+) -> Result<IcalFeed, String> {
+    ical::update_feed(&app, &id, &name, &color, enabled, &reminders, url.as_deref()).await
+}
+
+#[tauri::command]
+pub fn ical_remove(app: AppHandle, id: String) -> Result<(), String> {
+    ical::remove_feed(&app, &id)
+}
+
+#[tauri::command]
+pub fn ical_sync_now(app: AppHandle, force: bool) {
+    ical::sync_now(&app, force);
+}
+
 // ------------------------------------------------------------------ media & lyrics
 
 #[tauri::command]
@@ -575,4 +668,72 @@ pub fn timer_add(app: AppHandle, seconds: i64) -> Result<TimerView, String> {
 #[tauri::command]
 pub fn timer_skip(app: AppHandle) -> Result<TimerView, String> {
     timer::skip(&app)
+}
+
+// ------------------------------------------------------------------ system notifications
+
+#[tauri::command]
+pub fn sysnotif_get(app: AppHandle) -> SysNotifSnapshot {
+    sysnotif::snapshot(&app)
+}
+
+#[tauri::command]
+pub async fn sysnotif_request_access(app: AppHandle) -> Result<SysNotifSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || sysnotif::request_access(&app))
+        .await
+        .map_err(util::err)?
+}
+
+#[tauri::command]
+pub fn sysnotif_refresh(app: AppHandle) {
+    sysnotif::refresh_now(&app);
+}
+
+#[tauri::command]
+pub async fn sysnotif_dismiss(app: AppHandle, id: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || sysnotif::dismiss(&app, id))
+        .await
+        .map_err(util::err)?
+}
+
+#[tauri::command]
+pub async fn sysnotif_clear(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || sysnotif::clear_all(&app))
+        .await
+        .map_err(util::err)?
+}
+
+#[tauri::command]
+pub async fn sysnotif_apps(
+    app: AppHandle,
+    include_background: Option<bool>,
+) -> Result<Vec<RunningApp>, String> {
+    let bg = include_background.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || sysnotif::running_apps(&app, bg))
+        .await
+        .map_err(util::err)
+}
+
+#[tauri::command]
+pub async fn sysnotif_focus(app_key: String, app_name: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || sysnotif::focus_app(&app_key, &app_name))
+        .await
+        .map_err(util::err)
+}
+
+#[tauri::command]
+pub async fn sysnotif_reply(
+    app: AppHandle,
+    id: u32,
+    app_key: String,
+    sender: String,
+    body: Option<String>,
+    text: String,
+) -> Result<ReplyResult, String> {
+    let b = body.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        sysnotif::reply_notification(&app, id, &app_key, &sender, &b, &text)
+    })
+    .await
+    .map_err(util::err)?
 }

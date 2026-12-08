@@ -5,7 +5,8 @@
   import { onMount } from 'svelte';
   import { store, t } from '../lib/state.svelte';
   import { fmtClockSec } from '../lib/format';
-  import { fmtDate, fmtRingIn } from '../lib/i18n';
+  import { fmtDate, fmtDuration, fmtRingIn } from '../lib/i18n';
+  import { invalidLeads, maxLeadFor, shortLead } from '../lib/remind';
   import Icon from '../ui/Icon.svelte';
   import GTasks from '../ui/GTasks.svelte';
   import Keycap from '../ui/Keycap.svelte';
@@ -13,6 +14,7 @@
   import DatePop from './form/DatePop.svelte';
   import TimePop from './form/TimePop.svelte';
   import RepeatPop from './form/RepeatPop.svelte';
+  import LeadsPop from './form/LeadsPop.svelte';
   import LinkPop from './form/LinkPop.svelte';
 
   const rf = $derived(store.rf);
@@ -20,10 +22,15 @@
   const repeat = $derived(store.formRepeat());
   const left = $derived(due - store.now);
   const empty = $derived(!rf.text.trim());
-  const canSave = $derived(!empty);
+  const maxLead = $derived(maxLeadFor(due, store.now, repeat));
+  const badLeads = $derived(invalidLeads(rf.leads, maxLead));
+  const canSave = $derived(!empty && badLeads.length === 0);
   // Only offered while Google (with Tasks on) is connected, or when this reminder already has a copy.
   const gOk = $derived((store.google.connected && store.settings.tasksEnabled) || rf.google);
   const fallback = $derived(!rf.manual && !empty && store.formParsed().fallback);
+  const leadsSummary = $derived(
+    rf.leads.length ? rf.leads.map((m) => shortLead(m, store.lang)).join(' · ') : t('form.leadsExact'),
+  );
 
   let input: HTMLInputElement | undefined = $state();
   let busy = $state(false);
@@ -68,7 +75,7 @@
   function outside(e: PointerEvent) {
     if (!store.rf.pop) return;
     const el = e.target as Element | null;
-    if (el?.closest('.popwrap, .chips')) return;
+    if (el?.closest('.popwrap, .chips, .lsw')) return;
     store.rf.pop = null;
   }
 
@@ -151,70 +158,104 @@
     </div>
   </div>
 
-  {#if gOk}
-    <button
-      type="button"
-      class="gsw"
-      class:on={rf.google}
-      role="switch"
-      aria-checked={rf.google}
-      title={t('form.googleHint')}
-      onclick={() => (store.rf.google = !store.rf.google)}
-    >
-      <span class="gi"><GTasks size={14} /></span>
-      <span class="gt">{t('form.google')}</span>
-      <span class="knob"><i></i></span>
-    </button>
-  {/if}
-
   {#if rf.pop === 'date'}
     <div class="indent popwrap" use:reveal><DatePop /></div>
   {:else if rf.pop === 'time'}
     <div class="indent popwrap" use:reveal><TimePop /></div>
   {:else if rf.pop === 'repeat'}
     <div class="indent popwrap" use:reveal><RepeatPop /></div>
-  {:else if rf.pop === 'link'}
-    <div class="indent popwrap" use:reveal><LinkPop /></div>
   {:else}
-    {#if rf.files.length}
-      <div class="indent"><AttachSlider /></div>
+    <button
+      type="button"
+      class="lsw"
+      class:on={rf.pop === 'leads'}
+      class:has={rf.leads.length > 0 && !badLeads.length}
+      class:bad={badLeads.length > 0}
+      aria-expanded={rf.pop === 'leads'}
+      onclick={() => store.formTogglePop('leads')}
+    >
+      <span class="li"><Icon name={badLeads.length ? 'warn' : 'bell'} size={13} stroke={2.2} /></span>
+      <span class="lt">{t('form.leads')}</span>
+      <span class="lv ellipsis num">{leadsSummary}</span>
+      <span class="lchev" class:open={rf.pop === 'leads'}><Icon name="chevDown" size={12} stroke={2.4} /></span>
+    </button>
+    {#if badLeads.length && rf.pop !== 'leads'}
+      <div class="err lerr">
+        <Icon name="warn" size={12} stroke={2.6} />
+        <span>
+          {maxLead <= 0
+            ? t('form.leadsTooClose')
+            : t('form.leadsInvalid', { max: fmtDuration(store.lang, maxLead * 60_000) })}
+        </span>
+        <button type="button" class="lfix" onclick={() => (store.rf.leads = rf.leads.filter((m) => m <= maxLead))}>
+          {t('form.leadsTrim')}
+        </button>
+      </div>
     {/if}
-    <div class="indent up" class:hot={store.dropping}>
-      <div class="ut">
-        <Icon name="upload" size={16} stroke={2} />
-        <span>{store.dropping ? t('form.dropNow') : t('form.dropHere')}</span>
-      </div>
-      <div class="ub">
-        <button type="button" class="pick" onclick={() => store.formPick('file')}>
-          <Icon name="file" size={13} stroke={2.2} />{t('form.pickFile')}
-        </button>
-        <button type="button" class="sec" onclick={() => store.formPick('folder')}>
-          <Icon name="folder" size={13} stroke={2.2} />{t('form.folder')}
-        </button>
-        <button type="button" class="sec" onclick={() => store.formTogglePop('link')}>
-          <Icon name="link" size={13} stroke={2.2} />{t('form.link')}
-        </button>
-      </div>
-      {#if rf.note}<div class="note">{rf.note}</div>{/if}
-    </div>
 
-    <div class="foot">
-      <span class="keys">
-        <Keycap label="Enter" />{t('form.keySave')}<span class="sp"></span><Keycap label="Esc" />{t('form.keyCancel')}
-      </span>
-      <span class="btns">
-        <button type="button" class="btn big" onclick={() => store.formCancel()}>{t('form.cancel')}</button>
+    {#if rf.pop === 'leads'}
+      <div class="indent popwrap attached" use:reveal><LeadsPop /></div>
+    {:else}
+      {#if gOk}
         <button
           type="button"
-          class="btn big save"
-          class:dim={!canSave}
-          disabled={busy || (!canSave && !rf.files.length)}
-          onclick={submit}
+          class="gsw"
+          class:on={rf.google}
+          role="switch"
+          aria-checked={rf.google}
+          title={t('form.googleHint')}
+          onclick={() => (store.rf.google = !store.rf.google)}
         >
-          <Icon name="check" size={13} stroke={2.6} />{t('form.save')}
+          <span class="gi"><GTasks size={14} /></span>
+          <span class="gt">{t('form.google')}</span>
+          <span class="knob"><i></i></span>
         </button>
-      </span>
-    </div>
+      {/if}
+
+      {#if rf.pop === 'link'}
+        <div class="indent popwrap" use:reveal><LinkPop /></div>
+      {:else}
+        {#if rf.files.length}
+          <div class="indent"><AttachSlider /></div>
+        {/if}
+        <div class="indent up" class:hot={store.dropping}>
+          <div class="ut">
+            <Icon name="upload" size={16} stroke={2} />
+            <span>{store.dropping ? t('form.dropNow') : t('form.dropHere')}</span>
+          </div>
+          <div class="ub">
+            <button type="button" class="pick" onclick={() => store.formPick('file')}>
+              <Icon name="file" size={13} stroke={2.2} />{t('form.pickFile')}
+            </button>
+            <button type="button" class="sec" onclick={() => store.formPick('folder')}>
+              <Icon name="folder" size={13} stroke={2.2} />{t('form.folder')}
+            </button>
+            <button type="button" class="sec" onclick={() => store.formTogglePop('link')}>
+              <Icon name="link" size={13} stroke={2.2} />{t('form.link')}
+            </button>
+          </div>
+          {#if rf.note}<div class="note">{rf.note}</div>{/if}
+        </div>
+
+        <div class="foot">
+          <span class="keys">
+            <Keycap label="Enter" />{t('form.keySave')}<span class="sp"></span><Keycap label="Esc" />{t('form.keyCancel')}
+          </span>
+          <span class="btns">
+            <button type="button" class="btn big" onclick={() => store.formCancel()}>{t('form.cancel')}</button>
+            <button
+              type="button"
+              class="btn big save"
+              class:dim={!canSave}
+              disabled={busy || (!canSave && !rf.files.length && !badLeads.length)}
+              onclick={submit}
+            >
+              <Icon name="check" size={13} stroke={2.6} />{t('form.save')}
+            </button>
+          </span>
+        </div>
+      {/if}
+    {/if}
   {/if}
 </div>
 
@@ -374,6 +415,101 @@
     width: 1px;
     height: 12px;
     background: #1e4a44;
+  }
+  .lsw {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: calc(100% - 44px);
+    height: 32px;
+    padding: 0 10px 0 6px;
+    margin-left: 44px;
+    border-radius: 11px;
+    background: #0e0e11;
+    box-shadow: inset 0 0 0 1px #26262d;
+    color: var(--txt2);
+    text-align: left;
+    transition:
+      background 0.16s,
+      box-shadow 0.16s;
+  }
+  .lsw:hover {
+    background: #131318;
+  }
+  .lsw.has {
+    background: #171408;
+    box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.28);
+  }
+  .lsw.on {
+    background: #1c1808;
+    box-shadow: inset 0 0 0 1.5px var(--yel);
+  }
+  .lsw.bad {
+    background: #241013;
+    box-shadow: inset 0 0 0 1.5px var(--red-soft);
+  }
+  .lsw.bad .li {
+    background: rgba(248, 113, 113, 0.2);
+    color: var(--red-soft);
+  }
+  .lsw.bad .lv {
+    color: #fecaca;
+  }
+  .lchev {
+    display: grid;
+    transition: transform 0.16s;
+  }
+  .lchev.open {
+    transform: rotate(180deg);
+  }
+  .popwrap.attached {
+    margin-top: -5px;
+  }
+  .lerr {
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .lerr span {
+    flex: 1;
+    min-width: 0;
+  }
+  .lfix {
+    flex: none;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 10px;
+    background: rgba(248, 113, 113, 0.16);
+    box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.35);
+    font: 600 10.5px/1 var(--font);
+    color: #fecaca;
+  }
+  .lfix:hover {
+    background: rgba(248, 113, 113, 0.26);
+  }
+  .li {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    background: #2a2208;
+    color: var(--yel);
+  }
+  .lt {
+    flex: none;
+    font: 500 12.5px/1 var(--font);
+    color: #d4d4d8;
+  }
+  .lv {
+    flex: 1;
+    min-width: 0;
+    text-align: right;
+    font: 500 11.5px/1 var(--font);
+    color: var(--dim);
+  }
+  .lsw.has .lv {
+    color: #fde68a;
   }
   .gsw {
     display: flex;

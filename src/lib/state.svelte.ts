@@ -13,6 +13,8 @@ import type {
   Attachment,
   AttachmentDraft,
   GoogleData,
+  IcalData,
+  IcalFeed,
   TaskItem,
   GoogleStatus,
   Lang,
@@ -23,11 +25,13 @@ import type {
   PageId,
   Reminder,
   Repeat,
+  ReplyResult,
   ReportMode,
   Settings,
   Shape,
   Size,
   SpeedTick,
+  SysNotifSnapshot,
   TimerMode,
   TimerView,
   UpdateInfo,
@@ -59,8 +63,10 @@ import {
 } from './sizes';
 import { FONT_BODY_B, FONT_COMPACT, FONT_MONO, FONT_SMALL, textWidth } from './measure';
 import { ambientAt } from './ambient';
+import { eventEnd, mergeEvents } from './agenda';
 import { clamp, fmtClock, fmtSpeed, fmtTimer, fmtTotal, speedParts } from './format';
 import { normHex } from './evcolor';
+import { invalidLeads, maxLeadFor, normalizeLeads } from './remind';
 import { parseQuickAdd } from './quickadd';
 import { renderReportPng } from './report-png';
 import { lineAt, parseLrc, type LrcLine } from './lyrics';
@@ -84,7 +90,7 @@ export const DEFAULT_SETTINGS: Settings = {
   weatherCity: '',
   faceLeft: 'clockDate',
   faceRight: 'next',
-  pages: ['home', 'reminders', 'calendar', 'media', 'timer', 'speed'],
+  pages: ['home', 'notifications', 'reminders', 'calendar', 'media', 'timer', 'speed'],
   reduceMotion: false,
   alertPulse: true,
   alertPopup: true,
@@ -93,6 +99,8 @@ export const DEFAULT_SETTINGS: Settings = {
   upWarnVal: 2,
   upWarnUnit: 'MB/s',
   reminderWindowsNotify: true,
+  reminderLeads: [],
+  reminderLeadPopup: true,
   snoozeMinutes: 10,
   pomodoroFocus: 25,
   pomodoroBreak: 5,
@@ -120,6 +128,10 @@ export const DEFAULT_SETTINGS: Settings = {
   mediaRotateSec: 30,
   mediaRotateHoldSec: 6,
   mediaRotateItems: ['song', 'clock', 'agenda', 'weather'],
+  sysNotifEnabled: true,
+  sysNotifPopup: true,
+  sysNotifAllPopup: false,
+  sysNotifApps: [],
 };
 
 const EMPTY_TICK: SpeedTick = {
@@ -230,7 +242,7 @@ export interface FormFile extends AttachmentDraft {
   missing?: boolean;
 }
 
-export type FormPop = 'date' | 'time' | 'repeat' | 'link';
+export type FormPop = 'date' | 'time' | 'repeat' | 'leads' | 'link';
 
 export interface ReminderForm {
   editingId: number | null;
@@ -238,6 +250,8 @@ export interface ReminderForm {
   text: string;
   dueAt: number;
   repeat: Repeat;
+  /** Advance reminders (minutes before `dueAt`), sorted unique, max 5. */
+  leads: number[];
   /** Date / time / repeat were set by hand: the text no longer drives them. */
   manual: boolean;
   files: FormFile[];
@@ -292,6 +306,7 @@ function cleanSettings(s: Settings): Settings {
     downWarnVal: num(s.downWarnVal, DEFAULT_SETTINGS.downWarnVal),
     upWarnVal: num(s.upWarnVal, DEFAULT_SETTINGS.upWarnVal),
     snoozeMinutes: num(s.snoozeMinutes, DEFAULT_SETTINGS.snoozeMinutes),
+    reminderLeads: normalizeLeads(Array.isArray(s.reminderLeads) ? s.reminderLeads : []),
     calendarLeadMinutes: num(s.calendarLeadMinutes, DEFAULT_SETTINGS.calendarLeadMinutes),
     googleClientId: (s.googleClientId ?? '').trim(),
     googleClientSecret: (s.googleClientSecret ?? '').trim(),
@@ -302,12 +317,13 @@ function cleanSettings(s: Settings): Settings {
 let fileSeq = 0;
 const fileKey = () => `f${++fileSeq}`;
 
-function emptyForm(now: number): ReminderForm {
+function emptyForm(now: number, defaultLeads: readonly number[] = []): ReminderForm {
   return {
     editingId: null,
     text: '',
     dueAt: Math.ceil((now + 3_600_000) / 300_000) * 300_000,
     repeat: 'none',
+    leads: normalizeLeads(defaultLeads),
     manual: false,
     files: [],
     invalid: false,
@@ -356,6 +372,8 @@ class Store {
     error: null,
   });
   gdata = $state.raw<GoogleData>({ events: [], tasks: [], calendars: [], taskLists: [] });
+  ical = $state.raw<IcalData>({ feeds: [], events: [], lastSync: null });
+  sysnotif = $state.raw<SysNotifSnapshot>({ access: 'unspecified', items: [], error: null });
   report = $state.raw<UsageReport | null>(null);
   timer = $state.raw<TimerView>(EMPTY_TIMER);
   art = $state.raw<MediaArt>({ key: '', url: null });
@@ -558,6 +576,7 @@ class Store {
 
   pages = $derived.by((): PageId[] =>
     this.settings.pages.filter((p) => {
+      if (p === 'notifications') return this.settings.sysNotifEnabled;
       if (p === 'calendar') return this.settings.calendarEnabled || this.settings.tasksEnabled;
       if (p === 'media') return this.settings.mediaEnabled;
       return true;
@@ -578,6 +597,25 @@ class Store {
     this.list.filter((a) => a.source === 'reminder' && a.kind === 'due' && alive(a, this.now)).sort(byPriority),
   );
 
+  /** True when at least one iCal subscription is turned on. */
+  hasIcal = $derived(this.ical.feeds.some((f) => f.enabled));
+
+  /** Combined Google Calendar + iCal events when calendar display is enabled. */
+  allEvents = $derived.by(() =>
+    this.settings.calendarEnabled
+      ? mergeEvents(this.gdata.events, this.ical.events).sort((a, b) => a.start - b.start)
+      : [],
+  );
+
+  /** Most recent sync time across active agenda sources (Google and/or iCal). */
+  calLastSync = $derived.by((): number | null => {
+    const a = this.google.connected ? this.google.lastSync : null;
+    const b = this.hasIcal ? this.ical.lastSync : null;
+    if (a == null) return b;
+    if (b == null) return a;
+    return Math.max(a, b);
+  });
+
   /** Reminders + timed events coming up (home page, resting notch). */
   nextItems = $derived.by((): NextItem[] => {
     const now = this.now;
@@ -597,10 +635,10 @@ class Store {
       });
     }
     if (this.settings.calendarEnabled) {
-      for (const e of this.gdata.events) {
-        if (e.allDay || e.end <= now) continue;
+      for (const e of this.allEvents) {
+        if (e.allDay || e.holiday || eventEnd(e) <= now) continue;
         out.push({
-          key: `e${e.id}`,
+          key: `e${e.id}@${e.start}`,
           kind: 'event',
           title: e.title,
           at: e.start,
@@ -628,7 +666,7 @@ class Store {
     this.booted = true;
     await this.listen();
 
-    const [settings, info, snap, acts, rems, gs, gd, timer, art, lyrics] = await Promise.allSettled([
+    const [settings, info, snap, acts, rems, gs, gd, ic, sn, timer, art, lyrics] = await Promise.allSettled([
       api.settingsGet(),
       api.notchInfo(),
       api.speedSnapshot(),
@@ -636,6 +674,8 @@ class Store {
       api.remindersList(),
       api.googleStatus(),
       api.googleData(),
+      api.icalGet(),
+      api.sysnotifGet(),
       api.timerGet(),
       api.mediaArt(),
       api.lyricsGet(),
@@ -658,6 +698,8 @@ class Store {
     if (rems.status === 'fulfilled') this.reminders = rems.value;
     if (gs.status === 'fulfilled') this.google = gs.value;
     if (gd.status === 'fulfilled') this.gdata = gd.value;
+    if (ic.status === 'fulfilled') this.ical = ic.value;
+    if (sn.status === 'fulfilled') this.sysnotif = sn.value;
     if (timer.status === 'fulfilled') this.timer = timer.value;
     if (art.status === 'fulfilled') this.art = art.value;
     if (lyrics.status === 'fulfilled') this.lyrics = lyrics.value;
@@ -707,6 +749,8 @@ class Store {
       on<null>('reminders:changed', () => void this.refreshReminders()),
       on<GoogleStatus>('google:status', (s) => (this.google = s)),
       on<GoogleData>('google:data', (d) => (this.gdata = d)),
+      on<IcalData>('ical:data', (d) => (this.ical = d)),
+      on<SysNotifSnapshot>('sysnotif:data', (d) => (this.sysnotif = d)),
       on<TimerView>('timer:state', (t) => (this.timer = t)),
       on<MediaArt>('media:art', (a) => (this.art = a)),
       on<LyricsData>('lyrics:data', (l) => (this.lyrics = l)),
@@ -765,7 +809,7 @@ class Store {
     delete next[id];
     this.activities = next;
     this.queue = this.queue.filter((q) => q !== id);
-    if (this.view === 'alert' && this.alertId === id) this.dismissTransient();
+    if (this.view === 'alert' && this.alertId === id && this.drafts === 0) this.dismissTransient();
   }
 
   private onSettings(s: Settings) {
@@ -958,7 +1002,10 @@ class Store {
 
   private staleSync() {
     const p = this.activePage;
-    if ((p === 'home' || p === 'calendar') && this.google.connected) api.googleSyncNow(false).catch(() => {});
+    if (p === 'home' || p === 'calendar') {
+      if (this.google.connected) api.googleSyncNow(false).catch(() => {});
+      if (this.hasIcal) api.icalSyncNow(false).catch(() => {});
+    }
   }
 
   openFull() {
@@ -995,6 +1042,7 @@ class Store {
         else this.dismissTransient();
         break;
       case 'alert':
+        if (this.drafts > 0) break;
         this.dismissTransient();
         break;
     }
@@ -1021,7 +1069,10 @@ class Store {
         this.setView(this.dropReturn);
         break;
       case 'toast':
+        this.dismissTransient();
+        break;
       case 'alert':
+        if (this.drafts > 0) break;
         this.dismissTransient();
         break;
       case 'confirm':
@@ -1039,7 +1090,7 @@ class Store {
       // Unsaved input: stay (the Reminders form does the same while it is dirty).
       if (this.view === 'expanded' && this.drafts > 0) return;
       if ((this.view === 'expanded' && !this.peek) || this.view === 'full') this.collapse(false);
-      else if (this.view === 'settings' && !this.dirty) this.collapse(false);
+      else if (this.view === 'settings' && !this.dirty && this.drafts === 0) this.collapse(false);
       else if (this.view === 'form' && !this.formDirty()) this.closeForm();
     }, 140);
   }
@@ -1073,6 +1124,18 @@ class Store {
     clearTimeout(this.transientTimer);
     const tok = ++this.transientTok;
     this.transientTimer = setTimeout(() => this.dismissTransient(tok), ms);
+  }
+
+  /** Pauses the auto-dismiss timer while the user types an inline reply inside an alert. */
+  pauseTransient() {
+    this.transientTok++;
+    clearTimeout(this.transientTimer);
+  }
+
+  /** Restarts the auto-dismiss timer for the open alert after an inline reply closes. */
+  resumeTransient(ms?: number) {
+    if (this.view !== 'alert' || !this.alertAct) return;
+    this.armTransient(ms ?? alertDurationMs(this.alertAct));
   }
 
   dismissTransient(tok?: number) {
@@ -1121,8 +1184,8 @@ class Store {
 
   pumpPopups() {
     if (!this.ready || HOLD_POPUPS.includes(this.view)) return;
-    // Unsaved input in the Agenda: alerts wait in line until it is saved or discarded.
-    if (this.drafts > 0 && this.view === 'expanded') return;
+    // Unsaved input in the Agenda or an active inline reply: alerts wait in line.
+    if (this.drafts > 0 && (this.view === 'expanded' || this.view === 'alert')) return;
     const now = Date.now();
     this.queue = this.queue.filter((id) => {
       const a = this.activities[id];
@@ -1375,7 +1438,7 @@ class Store {
   // ====================================================== welcome
 
   async finishWelcome(use: { agenda: boolean; music: boolean; focus: boolean; speed: boolean }) {
-    const pages: PageId[] = ['home'];
+    const pages: PageId[] = ['home', 'notifications'];
     if (use.agenda) pages.push('reminders', 'calendar');
     if (use.music) pages.push('media');
     if (use.focus) pages.push('timer');
@@ -1594,12 +1657,13 @@ class Store {
       this.formReturn = RETURNABLE.includes(this.view) ? this.view : this.returnView;
       if (this.view === 'drop') this.formReturn = this.dropReturn;
     }
-    const f = emptyForm(Date.now());
+    const f = emptyForm(Date.now(), edit ? (edit.leads ?? []) : this.settings.reminderLeads);
     if (edit) {
       f.editingId = edit.id;
       f.text = edit.title;
       f.dueAt = edit.snoozedUntil ?? edit.dueAt;
       f.repeat = edit.repeat;
+      f.leads = normalizeLeads(edit.leads ?? []);
       f.manual = true;
       f.google = !!edit.gtaskId;
       f.files = edit.attachments.map((a) => ({
@@ -1626,6 +1690,7 @@ class Store {
       text: this.rf.text,
       due: this.rf.manual ? this.rf.dueAt : null,
       repeat: this.rf.manual ? this.rf.repeat : null,
+      leads: normalizeLeads(this.rf.leads),
       files: this.rf.files.map((f) => `${f.kind}:${f.target}`),
       google: this.rf.google,
     };
@@ -1736,6 +1801,7 @@ class Store {
     if (this.rf.text.trim()) parts.push(this.t('discard.text'));
     if (this.rf.manual) parts.push(this.t('discard.time'));
     if (this.rf.files.length) parts.push(this.t('discard.files', { n: this.rf.files.length }));
+    if (!parts.length) parts.push(this.t('discard.leads'));
     const what =
       parts.length > 1 ? `${parts.slice(0, -1).join(', ')} ${this.t('list.and')} ${parts[parts.length - 1]}` : parts[0] ?? '';
     const cap = what ? what.charAt(0).toUpperCase() + what.slice(1) : '';
@@ -1769,6 +1835,11 @@ class Store {
     const title = this.formTitle() || this.t('form.untitled');
     const due = this.formDue();
     const repeat = this.formRepeat();
+    const leads = normalizeLeads(this.rf.leads);
+    if (invalidLeads(leads, maxLeadFor(due, Date.now(), repeat)).length > 0) {
+      this.rf.shake++;
+      return false;
+    }
     const files: AttachmentDraft[] = this.rf.files.map((f) => ({
       kind: f.kind,
       target: f.target,
@@ -1781,8 +1852,8 @@ class Store {
     const wasSynced = editing != null && !!this.reminders.find((r) => r.id === editing)?.gtaskId;
     let savedId = editing;
     try {
-      if (editing != null) await api.reminderUpdate(editing, title, due, repeat, files);
-      else savedId = (await api.reminderAdd(title, due, repeat, files)).id;
+      if (editing != null) await api.reminderUpdate(editing, title, due, repeat, files, leads);
+      else savedId = (await api.reminderAdd(title, due, repeat, files, leads)).id;
     } catch (e) {
       this.fail(e);
       return false;
@@ -1883,12 +1954,14 @@ class Store {
     }
   }
 
-  /** Beranda's refresh: Google (when connected), reminders and the weather in one go. */
+  /** Beranda's refresh: Google (when connected), iCal (when enabled), reminders and weather. */
   refreshing = $state(false);
   refreshAll() {
     if (this.refreshing) return;
     this.refreshing = true;
     if (this.google.connected) api.googleSyncNow(true).catch((e) => this.fail(e));
+    if (this.hasIcal) api.icalSyncNow(true).catch((e) => this.fail(e));
+    if (this.settings.sysNotifEnabled) api.sysnotifRefresh().catch(() => {});
     void this.refreshReminders();
     void this.refreshWeather();
     setTimeout(() => (this.refreshing = false), 1400);
@@ -1899,6 +1972,96 @@ class Store {
     this.syncing = true;
     api.googleSyncNow(true).catch((e) => this.fail(e));
     setTimeout(() => (this.syncing = false), 1400);
+  }
+
+  /** Syncs whichever agenda sources are active (Google and/or iCal). */
+  syncAgenda() {
+    if (this.syncing) return;
+    this.syncing = true;
+    if (this.google.connected) api.googleSyncNow(true).catch((e) => this.fail(e));
+    if (this.hasIcal) api.icalSyncNow(true).catch((e) => this.fail(e));
+    setTimeout(() => (this.syncing = false), 1400);
+  }
+
+  syncIcal() {
+    if (this.syncing) return;
+    this.syncing = true;
+    api.icalSyncNow(true).catch((e) => this.fail(e));
+    setTimeout(() => (this.syncing = false), 1400);
+  }
+
+  async addIcalFeed(name: string, url: string, color: string | null, reminders: number[] | null): Promise<IcalFeed> {
+    const feed = await api.icalAdd(name, url, color, reminders);
+    return feed;
+  }
+
+  async updateIcalFeed(
+    id: string,
+    name: string,
+    color: string,
+    enabled: boolean,
+    reminders: number[],
+    url: string | null = null,
+  ): Promise<IcalFeed> {
+    return await api.icalUpdate(id, name, color, enabled, reminders, url);
+  }
+
+  async removeIcalFeed(id: string): Promise<void> {
+    await api.icalRemove(id);
+  }
+
+  // ====================================================== system notifications
+
+  async requestSysNotifAccess(): Promise<void> {
+    try {
+      this.sysnotif = await api.sysnotifRequestAccess();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  refreshSysNotif() {
+    api.sysnotifRefresh().catch(() => {});
+  }
+
+  async dismissSysNotif(id: number): Promise<void> {
+    try {
+      await api.sysnotifDismiss(id);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async clearSysNotif(): Promise<void> {
+    try {
+      await api.sysnotifClear();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async toggleImportantApp(key: string): Promise<void> {
+    const k = key.trim().toLowerCase();
+    if (!k) return;
+    const cur = this.settings.sysNotifApps;
+    const next = cur.includes(k) ? cur.filter((x) => x !== k) : [...cur, k];
+    await this.saveNow({ sysNotifApps: next });
+  }
+
+  focusSysNotifApp(appKey: string, appName: string) {
+    api.sysnotifFocus(appKey, appName).catch(() => {});
+  }
+
+  async replySysNotif(
+    id: number,
+    appKey: string,
+    sender: string,
+    body: string,
+    text: string,
+  ): Promise<ReplyResult> {
+    const res = await api.sysnotifReply(id, appKey, sender, body, text);
+    if (!res.ok) api.notchFocus().catch(() => {});
+    return res;
   }
 
   /** The stored Google sign-in predates the Tasks write permission. */

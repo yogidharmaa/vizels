@@ -30,6 +30,7 @@
     addDays,
     addMonths,
     dayKey,
+    eventEnd,
     indexByDay,
     inSyncWindow,
     mergeEvents,
@@ -64,10 +65,11 @@
   let loading = $state(false);
   let nonce = $state(0);
 
+  const hasAgenda = $derived(store.google.connected || store.hasIcal);
   const calOn = $derived(store.settings.calendarEnabled);
   const days = $derived(expanded ? monthGrid(anchor) : weekDays(anchor));
   const range = $derived(rangeOf(days));
-  const index = $derived(indexByDay(calOn ? mergeEvents(store.gdata.events, extra) : []));
+  const index = $derived(indexByDay(calOn ? mergeEvents(store.allEvents, extra) : []));
 
   // ---------------------------------------------------------- data on demand
 
@@ -116,7 +118,7 @@
     cache.clear();
     extra = [];
     nonce++;
-    store.syncGoogle();
+    store.syncAgenda();
   }
 
   // ---------------------------------------------------------- navigation
@@ -175,7 +177,7 @@
   const dayEvents = $derived.by(() => {
     const list = index.get(dayKey(sel)) ?? [];
     // Today hides what already ended unless "show past events" is on.
-    return isToday && !store.settings.showPastEvents ? list.filter((e) => e.end > store.now) : list;
+    return isToday && !store.settings.showPastEvents ? list.filter((e) => eventEnd(e) > store.now) : list;
   });
   const holidays = $derived(dayEvents.filter((e) => e.holiday));
   const hero = $derived(isToday ? nextEvent(dayEvents, store.now) : null);
@@ -185,7 +187,7 @@
 
   // Tasks: filtered by list; dated ones follow the selected day, undated + done sit under "today".
   let listFilter = $state('');
-  const tasksOn = $derived(store.settings.tasksEnabled);
+  const tasksOn = $derived(store.google.connected && store.settings.tasksEnabled);
   const allTasks = $derived(tasksOn ? store.gdata.tasks.filter((x) => !listFilter || x.listId === listFilter) : []);
   const tasks = $derived.by(() => {
     const dated = allTasks.filter((x) => x.due);
@@ -210,7 +212,7 @@
     memo.expanded = expanded;
     memo.tab = tab;
   });
-  const view = $derived<'events' | 'tasks'>(!calOn ? 'tasks' : !tasksOn ? 'events' : tab);
+  const view = $derived<'events' | 'tasks'>(tasksOn && (!calOn || tab === 'tasks') ? 'tasks' : 'events');
   const eventCount = $derived(rows.length + (hero ? 1 : 0));
   const taskCount = $derived(tasks.length + undated.length);
 
@@ -242,41 +244,47 @@
     }
     if (kind === 'event') refresh();
   }
-  const canCompose = $derived(calOn || tasksOn);
+  const canCompose = $derived(store.google.connected && (calOn || tasksOn));
 </script>
 
 <div class="page">
   <header class="ph">
     <span class="pt">
       {t('cal.title')}
-      {#if store.google.connected}
+      {#if hasAgenda}
         <span class="sub num">
-          {store.google.lastSync ? t('cal.synced', { t: fmtClock(store.google.lastSync) }) : t('cal.never')}
+          {store.calLastSync ? t('cal.synced', { t: fmtClock(store.calLastSync) }) : t('cal.never')}
         </span>
       {/if}
     </span>
-    {#if store.google.connected}
+    {#if hasAgenda}
       <span class="acts">
-        <!-- Open the full apps in the browser (agenda items open their own event). -->
-        <button type="button" class="pill" title={t('cal.openCalendar')} onclick={() => store.openUrl('https://calendar.google.com/calendar/')}>
-          <GCal size={12} />{t('cal.appCalendar')}<Icon name="ext" size={10} stroke={2.4} />
-        </button>
-        {#if store.settings.tasksEnabled}
-          <button type="button" class="pill" title={t('cal.openTasks')} onclick={() => store.openUrl('https://tasks.google.com/')}>
-            <GTasks size={13} />{t('cal.appTasks')}<Icon name="ext" size={10} stroke={2.4} />
+        {#if store.google.connected}
+          <!-- Open the full apps in the browser (agenda items open their own event). -->
+          <button type="button" class="pill" title={t('cal.openCalendar')} onclick={() => store.openUrl('https://calendar.google.com/calendar/')}>
+            <GCal size={12} />{t('cal.appCalendar')}<Icon name="ext" size={10} stroke={2.4} />
           </button>
-        {/if}
-        {#if canCompose}
-          <IconButton icon="plus" title={t('cal.add')} size={26} onclick={() => openCompose(view === 'tasks' ? 'task' : 'event')} />
+          {#if store.settings.tasksEnabled}
+            <button type="button" class="pill" title={t('cal.openTasks')} onclick={() => store.openUrl('https://tasks.google.com/')}>
+              <GTasks size={13} />{t('cal.appTasks')}<Icon name="ext" size={10} stroke={2.4} />
+            </button>
+          {/if}
+          {#if canCompose}
+            <IconButton icon="plus" title={t('cal.add')} size={26} onclick={() => openCompose(view === 'tasks' ? 'task' : 'event')} />
+          {/if}
+        {:else}
+          <button type="button" class="pill" onclick={() => store.enterSettings('calendar')}>
+            <Icon name="gear" size={11} stroke={2.3} />{t('cal.manageIcal')}
+          </button>
         {/if}
         <IconButton icon="sync" title={t('cal.sync')} size={26} spin={store.syncing || loading} onclick={refresh} />
       </span>
     {/if}
   </header>
 
-  {#if !store.google.connected}
+  {#if !hasAgenda}
     <Connect />
-  {:else if composing}
+  {:else if composing && store.google.connected}
     <div class="scroll list">
       <Composer kind={composing} day={sel} onclose={() => (composing = null)} onsaved={saved} />
     </div>
@@ -321,10 +329,12 @@
         <span class="tag">{t(view === 'tasks' ? 'cal.tasks' : 'cmp.event')}</span>
       {/if}
       <span class="sp"></span>
-      {#if view === 'tasks'}
-        <button type="button" class="btn-gt" onclick={() => openCompose('task')}><Icon name="plus" size={12} stroke={3} />{t('task.add')}</button>
-      {:else}
-        <button type="button" class="btn-grad addev" onclick={() => openCompose('event')}><Icon name="plus" size={12} stroke={3} />{t('cal.addEvent')}</button>
+      {#if store.google.connected}
+        {#if view === 'tasks'}
+          <button type="button" class="btn-gt" onclick={() => openCompose('task')}><Icon name="plus" size={12} stroke={3} />{t('task.add')}</button>
+        {:else}
+          <button type="button" class="btn-grad addev" onclick={() => openCompose('event')}><Icon name="plus" size={12} stroke={3} />{t('cal.addEvent')}</button>
+        {/if}
       {/if}
     </div>
 

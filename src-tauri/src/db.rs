@@ -73,8 +73,8 @@ pub type AppUsage = HashMap<(String, u32, String), u64>;
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
-    // Reminders sent to Google Tasks remember the task (older databases lack these).
-    for col in ["gtask_id", "gtask_list"] {
+    // Reminders columns added after initial schema (older databases lack these).
+    for col in ["gtask_id", "gtask_list", "leads"] {
         let has: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('reminders') WHERE name = ?1")?
             .exists(params![col])?;
@@ -369,6 +369,22 @@ pub fn prune_apps(conn: &Connection, before: &str) -> rusqlite::Result<()> {
 
 // ---------------------------------------------------------------- reminders
 
+fn parse_leads_json(raw: Option<String>) -> Vec<i64> {
+    let list = raw
+        .and_then(|s| serde_json::from_str::<Vec<i64>>(&s).ok())
+        .unwrap_or_default();
+    crate::google::clean_reminders(&list)
+}
+
+fn format_leads_json(leads: &[i64]) -> Option<String> {
+    let clean = crate::google::clean_reminders(leads);
+    if clean.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&clean).ok()
+    }
+}
+
 fn row_to_reminder(r: &Row<'_>) -> rusqlite::Result<Reminder> {
     Ok(Reminder {
         id: r.get(0)?,
@@ -382,11 +398,12 @@ fn row_to_reminder(r: &Row<'_>) -> rusqlite::Result<Reminder> {
         attachments: Vec::new(),
         gtask_id: r.get(8)?,
         gtask_list: r.get(9)?,
+        leads: parse_leads_json(r.get(10)?),
     })
 }
 
 const REMINDER_COLS: &str =
-    "id, title, due_at, repeat, done, fired_at, snoozed_until, created_at, gtask_id, gtask_list";
+    "id, title, due_at, repeat, done, fired_at, snoozed_until, created_at, gtask_id, gtask_list, leads";
 
 /// Remembers (or forgets, with `None`) the Google task a reminder was sent to.
 pub fn reminder_set_gtask(conn: &Connection, id: i64, task: Option<(&str, &str)>) -> rusqlite::Result<()> {
@@ -423,11 +440,13 @@ pub fn reminder_insert(
     title: &str,
     due_at: i64,
     repeat: &str,
+    leads: &[i64],
     now: i64,
 ) -> rusqlite::Result<i64> {
+    let leads_json = format_leads_json(leads);
     conn.execute(
-        "INSERT INTO reminders (title, due_at, repeat, done, created_at) VALUES (?1, ?2, ?3, 0, ?4)",
-        params![title, due_at, repeat, now],
+        "INSERT INTO reminders (title, due_at, repeat, done, created_at, leads) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+        params![title, due_at, repeat, now, leads_json],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -438,12 +457,14 @@ pub fn reminder_update(
     title: &str,
     due_at: i64,
     repeat: &str,
+    leads: &[i64],
 ) -> rusqlite::Result<()> {
+    let leads_json = format_leads_json(leads);
     conn.execute(
-        "UPDATE reminders SET title = ?2, due_at = ?3, repeat = ?4, done = 0,
+        "UPDATE reminders SET title = ?2, due_at = ?3, repeat = ?4, leads = ?5, done = 0,
             fired_at = NULL, snoozed_until = NULL
          WHERE id = ?1",
-        params![id, title, due_at, repeat],
+        params![id, title, due_at, repeat, leads_json],
     )?;
     Ok(())
 }

@@ -28,7 +28,7 @@ export function byPriority(a: Activity, b: Activity): number {
 
 /** Upcoming reminders and calendar events count down instead of staying. */
 export function isCountdown(a: Activity): boolean {
-  return (a.source === 'reminder' && a.kind === 'upcoming') || a.source === 'calendar';
+  return (a.source === 'reminder' && (a.kind === 'upcoming' || a.kind === 'soon')) || a.source === 'calendar';
 }
 
 export type PeekStage = 'far' | '15m' | '5m' | '1m' | 'now';
@@ -90,6 +90,8 @@ export function pageOf(a: Activity | null | undefined): PageId {
       return 'timer';
     case 'speed':
       return 'speed';
+    case 'sysnotif':
+      return 'notifications';
     default:
       return 'home';
   }
@@ -103,11 +105,13 @@ export function alertDurationMs(a: Activity): number {
     case 'calendar':
       return a.actions.includes('join') ? 15000 : 9000;
     case 'reminder':
-      return 30000;
+      return a.kind === 'soon' ? 12000 : 30000;
     case 'timer':
       return 20000;
     case 'update':
       return 15000;
+    case 'sysnotif':
+      return 6500;
     default:
       return 8000;
   }

@@ -5,13 +5,13 @@ import { parseLrc, lineAt } from '../src/lib/lyrics';
 import { ambientAt } from '../src/lib/ambient';
 import { badgeOf, extOf, isExecutable, linkLabel, normalizeUrl, linkName, fmtSize, sameTarget } from '../src/lib/attach';
 import { smoothPath, sparkPoints, reportMax, nearestIndex } from '../src/lib/chart';
-import { translate, fmtDue, fmtCountdown, fmtRingIn, googleErrorText, bucketLabel, DICT } from '../src/lib/i18n';
-import { speedParts, fmtTotal, fmtAxis, fmtTimer, fmtClockSec } from '../src/lib/format';
+import { translate, fmtDue, fmtCountdown, fmtRingIn, googleErrorText, icalErrorText, bucketLabel, DICT } from '../src/lib/i18n';
+import { speedParts, fmtTotal, fmtAxis, fmtTimer, fmtClockSec, fmtSpan } from '../src/lib/format';
 import { WheelPager, type WheelInput } from '../src/lib/wheel';
 import { locateAuto, roundCoord, weatherIcon, weatherLabel } from '../src/lib/weather';
-import { addDays, addMonths, dayKey, indexByDay, inSyncWindow, mergeEvents, monthGrid, nextEvent, rangeOf, sameMonth, weekDays, weekStart } from '../src/lib/agenda';
+import { addDays, addMonths, dayKey, eventEnd, indexByDay, inSyncWindow, mergeEvents, monthGrid, nextEvent, rangeOf, sameMonth, weekDays, weekStart } from '../src/lib/agenda';
 import { EVENT_COLORS, EVENT_COLORS_ROW1, colorName, evVars, inkOn, luminance, normHex } from '../src/lib/evcolor';
-import { MAX_LEAD_MIN, MAX_REMINDERS, addLead, normalizeLeads, removeLead, splitLead, toMinutes } from '../src/lib/remind';
+import { MAX_LEAD_MIN, MAX_REMINDERS, addLead, invalidLeads, maxLeadFor, normalizeLeads, removeLead, shortLead, splitLead, toMinutes } from '../src/lib/remind';
 import type { Activity, CalEvent, Repeat } from '../src/lib/types';
 
 declare const process: { exitCode?: number };
@@ -409,6 +409,13 @@ function agendaTests() {
   check('nextEvent: running event wins', nextEvent([ev({ id: 'p', start: at(12, 7, 8), end: at(12, 7, 8, 30) }), timed, ev({ id: 'q', start: at(12, 7, 11), end: at(12, 7, 12) })], nowMs)?.id === 'a');
   check('nextEvent: skips all-day and holidays', nextEvent([allDay, hol], nowMs) === null);
   check('nextEvent: nothing left', nextEvent([ev({ start: at(12, 7, 8), end: at(12, 7, 9) })], nowMs) === null);
+  const point = ev({ id: 'due', title: 'PR 4 is due', start: at(12, 8, 23, 59), end: at(12, 8, 23, 59) });
+  check('eventEnd: point event gets 1 min grace', eventEnd(point) === point.start + 60_000);
+  check('eventEnd: timed span & all-day unchanged', eventEnd(timed) === timed.end && eventEnd(allDay) === allDay.end);
+  check('nextEvent: point event stays visible during its minute', nextEvent([point], point.start + 30_000)?.id === 'due');
+  check('nextEvent: point event drops after its minute', nextEvent([point], point.start + 60_000) === null);
+  check('fmtSpan: range vs single time', fmtSpan(at(12, 8, 9, 0), at(12, 8, 10, 30)) === '09:00–10:30' && fmtSpan(point.start, point.end) === '23:59');
+  check('icalErrorText: known and HTTP codes', icalErrorText('id', 'http_404').includes('404') && icalErrorText('en', 'invalid_ics').includes('iCal') && icalErrorText('id', 'weird').includes('weird'));
 }
 agendaTests();
 
@@ -442,6 +449,37 @@ function remindTests() {
   check('addLead: adds in order, ignores duplicates', addLead([30], 10).join() === '10,30' && addLead([10, 30], 10).join() === '10,30');
   check('addLead: invalid or full list is left alone', addLead([10], 0).join() === '10' && addLead([1, 2, 3, 4, 5], 6).join() === '1,2,3,4,5');
   check('removeLead', removeLead([10, 30, 60], 30).join() === '10,60' && removeLead([10], 99).join() === '10');
+  check(
+    'shortLead: id & en',
+    shortLead(10, 'id') === '10m' &&
+      shortLead(60, 'id') === '1j' &&
+      shortLead(60, 'en') === '1h' &&
+      shortLead(2880, 'id') === '2h' &&
+      shortLead(2880, 'en') === '2d' &&
+      shortLead(10080, 'id') === '1mg' &&
+      shortLead(10080, 'en') === '1w',
+  );
+  const soonRem = act('reminder-lead:1', { source: 'reminder', kind: 'soon' });
+  const dueRem = act('reminder:1', { source: 'reminder', kind: 'due' });
+  check('reminder soon is countdown with 12s alert', isCountdown(soonRem) && !isCountdown(dueRem) && alertDurationMs(soonRem) === 12000 && alertDurationMs(dueRem) === 30000);
+  const base = 1_700_000_000_000;
+  check(
+    'maxLeadFor: strictly shorter than remaining time for one-off',
+    maxLeadFor(base + 5 * 60_000, base, 'none') === 4 &&
+      maxLeadFor(base + 5 * 60_000 + 30_000, base, 'none') === 5 &&
+      maxLeadFor(base + 60_000, base, 'none') === 0 &&
+      maxLeadFor(base + 75_000, base, 'none') === 1 &&
+      maxLeadFor(base - 10_000, base, 'none') === 0,
+  );
+  check(
+    'maxLeadFor: repeating bounded by cycle',
+    maxLeadFor(base + 5 * 60_000, base, 'daily') === 1439 &&
+      maxLeadFor(base + 5 * 60_000, base, 'weekdays') === 1439 &&
+      maxLeadFor(base + 5 * 60_000, base, 'weekly') === 10079,
+  );
+  check('invalidLeads: catches leads >= time remaining', invalidLeads([2, 4, 5, 10], 4).join() === '5,10');
+  const snAct = act('sysnotif:99', { source: 'sysnotif', kind: 'toast' });
+  check('sysnotif routes to notifications page with 6.5s alert', pageOf(snAct) === 'notifications' && alertDurationMs(snAct) === 6500);
 }
 remindTests();
 

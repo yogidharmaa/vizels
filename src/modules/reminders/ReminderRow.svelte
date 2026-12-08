@@ -2,6 +2,7 @@
   // One reminder: round "done" check, title, due + repeat, 📎 n. Click = edit.
   import { store, t } from '../../lib/state.svelte';
   import { fmtDue } from '../../lib/i18n';
+  import { shortLead, splitLead } from '../../lib/remind';
   import type { Reminder } from '../../lib/types';
   import Icon from '../../ui/Icon.svelte';
   import GTasks from '../../ui/GTasks.svelte';
@@ -16,6 +17,16 @@
   const overdue = $derived(due <= store.now);
   const soon = $derived(!overdue && due - store.now < 15 * 60_000);
   const missing = $derived(r.attachments.some((a) => a.missing));
+  const leads = $derived(r.leads ?? []);
+  const leadsShort = $derived(leads.map((m) => shortLead(m, store.lang)).join(', '));
+  const leadsTip = $derived(
+    leads
+      .map((m) => {
+        const { n, unit } = splitLead(m);
+        return t(`cmp.before.${unit}`, { n });
+      })
+      .join(' · '),
+  );
   // A repeating reminder comes back with a new due time: the row resets itself.
   let doneFor = $state<number | null>(null);
   const done = $derived(doneFor === r.dueAt);
@@ -38,6 +49,9 @@
       {#if r.snoozedUntil}<span class="badge"><Icon name="snooze" size={10} stroke={2.4} /></span>{/if}
       {#if r.repeat !== 'none'}
         <span class="badge"><Icon name="repeat" size={10} stroke={2.4} />{t(`rep.${r.repeat}`)}</span>
+      {/if}
+      {#if leads.length}
+        <span class="badge lead num" title={leadsTip}><Icon name="bell" size={9.5} stroke={2.4} />{leadsShort}</span>
       {/if}
     </span>
   </button>
@@ -147,11 +161,20 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    flex: none;
     padding: 1px 5px;
     border-radius: 6px;
     background: #18181c;
     font: 600 10px/1.4 var(--font);
     color: var(--txt2);
+  }
+  .badge.lead {
+    background: #241e09;
+    color: #fde68a;
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .files {
     display: inline-flex;

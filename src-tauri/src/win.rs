@@ -82,6 +82,23 @@ mod ffi {
         pub id: [u64; 2],
     }
 
+    /// `PROCESSENTRY32W` from tlhelp32.h.
+    #[repr(C)]
+    pub struct ProcessEntry32W {
+        pub size: u32,
+        pub cnt_usage: u32,
+        pub process_id: u32,
+        pub default_heap_id: usize,
+        pub module_id: u32,
+        pub cnt_threads: u32,
+        pub parent_process_id: u32,
+        pub pri_class_base: i32,
+        pub flags: u32,
+        pub exe_file: [u16; 260],
+    }
+
+    pub type EnumWindowsProc = unsafe extern "system" fn(*mut c_void, isize) -> i32;
+
     #[link(name = "user32")]
     extern "system" {
         pub fn GetCursorPos(point: *mut Point) -> i32;
@@ -95,7 +112,26 @@ mod ffi {
         pub fn MonitorFromPoint(point: Point, flags: u32) -> *mut c_void;
         pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
         pub fn GetClassNameW(hwnd: *mut c_void, name: *mut u16, max: i32) -> i32;
+        pub fn GetWindowTextW(hwnd: *mut c_void, text: *mut u16, max: i32) -> i32;
+        pub fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
         pub fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        pub fn EnumWindows(cb: EnumWindowsProc, lparam: isize) -> i32;
+        pub fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn OpenClipboard(owner: *mut c_void) -> i32;
+        pub fn EmptyClipboard() -> i32;
+        pub fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        pub fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            attr: u32,
+            value: *mut c_void,
+            size: u32,
+        ) -> i32;
     }
 
     #[link(name = "iphlpapi")]
@@ -120,8 +156,15 @@ mod ffi {
             size: *mut u32,
         ) -> i32;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        pub fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        pub fn GlobalUnlock(mem: *mut c_void) -> i32;
+        pub fn GlobalFree(mem: *mut c_void) -> *mut c_void;
         pub fn GetCurrentProcessId() -> u32;
         pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        pub fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        pub fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
         pub fn CreateFileW(
             name: *const u16,
             access: u32,
@@ -732,6 +775,190 @@ pub fn path_by_identity(_old_path: &str, _id: FileIdentity) -> Option<String> {
     None
 }
 
+/// Visible top-level desktop windows as `(exe_name, window_title)` — matches what
+/// Task Manager groups under "Apps" (excludes Vizels and Windows shell surfaces).
+#[cfg(windows)]
+pub fn visible_window_apps() -> Vec<(String, String)> {
+    use std::ffi::c_void;
+
+    struct Ctx {
+        self_pid: u32,
+        out: Vec<(String, String)>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut Ctx);
+        if ffi::IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let tlen = ffi::GetWindowTextLengthW(hwnd);
+        if tlen <= 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        ffi::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == ctx.self_pid {
+            return 1;
+        }
+        let mut class = [0u16; 64];
+        let cn = ffi::GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..cn.max(0) as usize]);
+        if matches!(
+            class.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "EdgeUiInputTopWndClass"
+                | "PopupHost"
+        ) {
+            return 1;
+        }
+        let mut title_buf = vec![0u16; (tlen as usize + 1).min(256)];
+        let n = ffi::GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = String::from_utf16_lossy(&title_buf[..n.max(0) as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return 1;
+        }
+        if let Some(exe) = process_name(pid) {
+            ctx.out.push((exe, title));
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        self_pid: unsafe { ffi::GetCurrentProcessId() },
+        out: Vec::new(),
+    };
+    unsafe {
+        ffi::EnumWindows(cb, (&mut ctx as *mut Ctx) as isize);
+    }
+    ctx.out
+}
+
+#[cfg(not(windows))]
+pub fn visible_window_apps() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+/// Distinct running process executable names (without `.exe`), matching Task Manager.
+#[cfg(windows)]
+pub fn running_process_names() -> Vec<String> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    let snap = unsafe { ffi::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == INVALID_HANDLE {
+        return Vec::new();
+    }
+    let mut entry = ffi::ProcessEntry32W {
+        size: std::mem::size_of::<ffi::ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        process_id: 0,
+        default_heap_id: 0,
+        module_id: 0,
+        cnt_threads: 0,
+        parent_process_id: 0,
+        pri_class_base: 0,
+        flags: 0,
+        exe_file: [0u16; 260],
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut ok = unsafe { ffi::Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let len = entry
+            .exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.exe_file.len());
+        let file = String::from_utf16_lossy(&entry.exe_file[..len]);
+        let name = if file.to_ascii_lowercase().ends_with(".exe") {
+            file[..file.len() - 4].to_string()
+        } else {
+            file
+        };
+        if !name.is_empty() && seen.insert(name.to_ascii_lowercase()) {
+            out.push(name);
+        }
+        ok = unsafe { ffi::Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        ffi::CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn running_process_names() -> Vec<String> {
+    Vec::new()
+}
+
+/// Brings the first visible window whose exe or title matches `matcher` to the foreground.
+#[cfg(windows)]
+pub fn focus_window<F: Fn(&str, &str) -> bool>(matcher: F) -> bool {
+    use std::ffi::c_void;
+    const SW_RESTORE: i32 = 9;
+
+    struct Ctx<'a, F> {
+        self_pid: u32,
+        matcher: &'a F,
+        found: *mut c_void,
+    }
+
+    unsafe extern "system" fn cb<F: Fn(&str, &str) -> bool>(
+        hwnd: *mut c_void,
+        lparam: isize,
+    ) -> i32 {
+        let ctx = &mut *(lparam as *mut Ctx<'_, F>);
+        if ffi::IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        ffi::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == ctx.self_pid {
+            return 1;
+        }
+        let tlen = ffi::GetWindowTextLengthW(hwnd);
+        if tlen <= 0 {
+            return 1;
+        }
+        let mut title_buf = vec![0u16; (tlen as usize + 1).min(256)];
+        let n = ffi::GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = String::from_utf16_lossy(&title_buf[..n.max(0) as usize]);
+        let exe = process_name(pid).unwrap_or_default();
+        if (ctx.matcher)(&exe, &title) {
+            ctx.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        self_pid: unsafe { ffi::GetCurrentProcessId() },
+        matcher: &matcher,
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        ffi::EnumWindows(cb::<F>, (&mut ctx as *mut Ctx<'_, F>) as isize);
+        if !ctx.found.is_null() {
+            if ffi::IsIconic(ctx.found) != 0 {
+                ffi::ShowWindow(ctx.found, SW_RESTORE);
+            }
+            ffi::SetForegroundWindow(ctx.found);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_window<F: Fn(&str, &str) -> bool>(_matcher: F) -> bool {
+    false
+}
+
 /// Opens Explorer with the item selected ("Show in folder").
 #[cfg(windows)]
 pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
@@ -746,4 +973,155 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn reveal_in_explorer(_path: &str) -> Result<(), String> {
     Err("unsupported".into())
+}
+
+/// Copies UTF-8 text into the Windows clipboard (`CF_UNICODETEXT`).
+#[cfg(windows)]
+pub fn clipboard_set_text(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    let units = wide(text);
+    let byte_len = units.len() * std::mem::size_of::<u16>();
+
+    // Retry briefly if another app momentarily holds the clipboard lock.
+    let mut opened = false;
+    for _ in 0..6 {
+        if unsafe { ffi::OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !opened {
+        return Err("clipboard_busy".into());
+    }
+
+    let result = unsafe {
+        if ffi::EmptyClipboard() == 0 {
+            Err("clipboard_empty_failed".to_string())
+        } else {
+            let hmem = ffi::GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                Err("clipboard_alloc_failed".to_string())
+            } else {
+                let dst = ffi::GlobalLock(hmem) as *mut u16;
+                if dst.is_null() {
+                    ffi::GlobalFree(hmem);
+                    Err("clipboard_lock_failed".to_string())
+                } else {
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+                    ffi::GlobalUnlock(hmem);
+                    if ffi::SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                        ffi::GlobalFree(hmem);
+                        Err("clipboard_set_failed".to_string())
+                    } else {
+                        // Clipboard owns `hmem` after a successful `SetClipboardData`.
+                        Ok(())
+                    }
+                }
+            }
+        }
+    };
+    unsafe {
+        ffi::CloseClipboard();
+    }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_set_text(_text: &str) -> Result<(), String> {
+    Err("unsupported".into())
+}
+
+/// `true` when Windows DWM has cloaked the window (typical for pre-created, hidden
+/// UWP `CoreWindow`s like Windows 11 Notification Center that still report non-zero rects).
+#[cfg(windows)]
+pub fn is_window_cloaked(hwnd: isize) -> bool {
+    const DWMWA_CLOAKED: u32 = 14;
+    if hwnd == 0 {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        ffi::DwmGetWindowAttribute(
+            hwnd as *mut std::ffi::c_void,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+#[cfg(windows)]
+pub fn is_window_visible_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return true;
+    }
+    unsafe { ffi::IsWindowVisible(hwnd as *mut std::ffi::c_void) != 0 }
+}
+
+/// Sends a `Win+N` chord (Windows 11 Notification Center toggle) via `SendInput`.
+#[cfg(windows)]
+pub fn send_win_n() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_LWIN, VK_N,
+    };
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let seq = [
+        key(VK_LWIN, false),
+        key(VK_N, false),
+        key(VK_N, true),
+        key(VK_LWIN, true),
+    ];
+    let sent = unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32) };
+    sent == seq.len() as u32
+}
+
+/// Sends a single `Escape` keypress (closes Windows Notification Center cleanly).
+#[cfg(windows)]
+pub fn send_escape() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_ESCAPE,
+    };
+    let seq = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_ESCAPE,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_ESCAPE,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let sent = unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32) };
+    sent == seq.len() as u32
 }

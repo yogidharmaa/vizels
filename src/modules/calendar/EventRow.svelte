@@ -1,7 +1,8 @@
 <script lang="ts">
   // Calendar event: time column, calendar-coloured bar, title, when / where, Join.
   import { store, t } from '../../lib/state.svelte';
-  import { fmtClock } from '../../lib/format';
+  import { fmtClock, fmtSpan } from '../../lib/format';
+  import { eventEnd } from '../../lib/agenda';
   import { fmtDuration } from '../../lib/i18n';
   import type { CalEvent } from '../../lib/types';
   import Icon from '../../ui/Icon.svelte';
@@ -13,19 +14,20 @@
   let { ev }: Props = $props();
 
   const now = $derived(store.now);
-  const live = $derived(!ev.allDay && ev.start <= now && ev.end > now);
-  const past = $derived(ev.end <= now);
+  const endAt = $derived(eventEnd(ev));
+  const live = $derived(!ev.allDay && ev.start <= now && endAt > now);
+  const past = $derived(endAt <= now);
   const soon = $derived(!ev.allDay && !live && !past && ev.start - now <= store.settings.calendarLeadMinutes * 60_000);
   const join = $derived(
     store.settings.joinButton &&
       !!ev.joinUrl &&
       now >= ev.start - store.settings.joinLeadMinutes * 60_000 &&
-      now < ev.end,
+      now < endAt,
   );
 
   const when = $derived.by(() => {
     if (ev.allDay) return t('cal.allDay');
-    const span = `${fmtClock(ev.start)}–${fmtClock(ev.end)}`;
+    const span = fmtSpan(ev.start, ev.end);
     if (past) return `${t('cal.ended')} · ${span}`;
     if (live) return `${t('cal.now')} · ${span}`;
     if (ev.start - now < 3 * 3600_000) return t('cal.startsIn', { d: fmtDuration(store.lang, ev.start - now) });
@@ -44,7 +46,7 @@
     <span class="main">
       <span class="ttl ellipsis">{ev.title}</span>
       <span class="meta ellipsis">
-        {when}{#if ev.location && !ev.joinUrl}<span class="loc"><Icon name="pin" size={10} stroke={2.4} />{ev.location}</span>{/if}
+        {when}{#if ev.location && !ev.joinUrl}<span class="loc"><Icon name="pin" size={10} stroke={2.4} />{ev.location}</span>{:else if ev.category && !ev.joinUrl}<span class="cat">· {ev.category}</span>{/if}
       </span>
     </span>
   </button>
@@ -121,6 +123,10 @@
     align-items: center;
     gap: 2px;
     margin-left: 6px;
+    color: var(--dim);
+  }
+  .cat {
+    margin-left: 5px;
     color: var(--dim);
   }
   .join {
