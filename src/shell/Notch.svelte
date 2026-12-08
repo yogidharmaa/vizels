@@ -137,20 +137,30 @@
 
 <div class="stage" class:bottom class:pill class:xray={store.xray && store.view === 'compact'} style:--pad="{pill ? PILL_GAP : 0}px">
   {#if !pill && !bottom && shoulder > 1}
-    <i
+    <!-- Overlap 2 px inward behind .notch so fractional spring widths / Windows DPI scaling
+         can never open a 1 px hairline seam between the notch and its concave shoulders. -->
+    <svg
       class="shoulder l"
+      viewBox="0 0 10 8"
+      preserveAspectRatio="none"
+      aria-hidden="true"
       style:left="calc(50% - {drawW / 2 + shoulder}px)"
-      style:width="{shoulder}px"
+      style:width="{shoulder + 2}px"
       style:height="{shoulder}px"
-      style:--s="{shoulder}px"
-    ></i>
-    <i
+    >
+      <path d="M0 0 H10 V8 H8 A8 8 0 0 0 0 0 Z" fill="var(--isl)" />
+    </svg>
+    <svg
       class="shoulder r"
-      style:left="calc(50% + {drawW / 2}px)"
-      style:width="{shoulder}px"
+      viewBox="0 0 10 8"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+      style:left="calc(50% + {drawW / 2 - 2}px)"
+      style:width="{shoulder + 2}px"
       style:height="{shoulder}px"
-      style:--s="{shoulder}px"
-    ></i>
+    >
+      <path d="M0 0 H10 A8 8 0 0 0 2 8 H0 Z" fill="var(--isl)" />
+    </svg>
   {/if}
   <div
     bind:this={notchEl}
@@ -241,13 +251,15 @@
   .shoulder {
     position: absolute;
     top: 0;
+    display: block;
     pointer-events: none;
+    shape-rendering: geometricPrecision;
   }
-  .shoulder.l {
-    background: radial-gradient(circle at 0 100%, transparent calc(var(--s) - 0.5px), var(--isl) var(--s));
+  .stage.xray .shoulder.l {
+    clip-path: inset(0 2px 0 0);
   }
-  .shoulder.r {
-    background: radial-gradient(circle at 100% 100%, transparent calc(var(--s) - 0.5px), var(--isl) var(--s));
+  .stage.xray .shoulder.r {
+    clip-path: inset(0 0 0 2px);
   }
   .notch.pulse {
     animation: rim-yel 1.2s ease-in-out infinite;

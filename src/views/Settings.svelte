@@ -20,6 +20,7 @@
     SpeedUnit,
   } from '../lib/types';
   import GoogleButton from '../ui/GoogleButton.svelte';
+  import HomeBgSettings from '../ui/HomeBgSettings.svelte';
   import IcalSettings from '../modules/calendar/IcalSettings.svelte';
   import Icon from '../ui/Icon.svelte';
   import IconButton from '../ui/IconButton.svelte';
@@ -541,6 +542,9 @@
         {@render sw('tuck', t('set.tuck'), t('set.tuckDesc'))}
         {@render sw('reduceMotion', t('set.reduceMotion'), t('set.reduceMotionDesc'))}
       </section>
+
+      <div class="grp">{t('bg.group')}</div>
+      <HomeBgSettings />
 
       <div class="grp">{t('set.faceLeft')}</div>
       <div class="chips" role="radiogroup" aria-label={t('set.faceLeft')}>

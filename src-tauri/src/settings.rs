@@ -16,6 +16,7 @@ pub const PAGES: [&str; 7] = [
 const FACE_LEFT: [&str; 4] = ["clockDate", "clock", "speed", "today"];
 const FACE_RIGHT: [&str; 4] = ["next", "speed", "today", "none"];
 const LYRICS_SOURCES: [&str; 3] = ["both", "lrclib", "local"];
+const HOME_BG_SCOPES: [&str; 2] = ["header", "full"];
 /// What the resting notch can rotate through while a song plays without a lyric line.
 pub const AMBIENT: [&str; 6] = ["song", "clock", "agenda", "weather", "speed", "today"];
 const AMBIENT_DEFAULT: [&str; 4] = ["song", "clock", "agenda", "weather"];
@@ -58,6 +59,14 @@ pub struct Settings {
     /// Enabled dot-scroll pages in display order.
     pub pages: Vec<String>,
     pub reduce_motion: bool,
+    /// Optional custom Home background photo/GIF layout (`header` = top banner fading to black, `full` = whole Home page).
+    pub home_bg_scope: String,
+    /// Non-destructive crop focal point X (`0..=100` %, preserves GIF animation).
+    pub home_bg_x: f64,
+    /// Non-destructive crop focal point Y (`0..=100` %, preserves GIF animation).
+    pub home_bg_y: f64,
+    /// Non-destructive crop zoom factor (`1.0..=2.5`).
+    pub home_bg_zoom: f64,
 
     // Speed alerts
     pub alert_pulse: bool,
@@ -146,6 +155,10 @@ impl Default for Settings {
             face_right: "next".into(),
             pages: PAGES.iter().map(|p| p.to_string()).collect(),
             reduce_motion: false,
+            home_bg_scope: "header".into(),
+            home_bg_x: 50.0,
+            home_bg_y: 50.0,
+            home_bg_zoom: 1.0,
 
             alert_pulse: true,
             alert_popup: true,
@@ -212,6 +225,22 @@ impl Settings {
         one_of(&mut self.face_left, &FACE_LEFT, "clockDate");
         one_of(&mut self.face_right, &FACE_RIGHT, "next");
         one_of(&mut self.lyrics_source, &LYRICS_SOURCES, "both");
+        one_of(&mut self.home_bg_scope, &HOME_BG_SCOPES, "header");
+        self.home_bg_x = if self.home_bg_x.is_finite() {
+            self.home_bg_x.clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
+        self.home_bg_y = if self.home_bg_y.is_finite() {
+            self.home_bg_y.clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
+        self.home_bg_zoom = if self.home_bg_zoom.is_finite() {
+            self.home_bg_zoom.clamp(1.0, 2.5)
+        } else {
+            1.0
+        };
         one_of(&mut self.down_warn_unit, &SPEED_UNITS, "MB/s");
         one_of(&mut self.up_warn_unit, &SPEED_UNITS, "MB/s");
         if !(self.down_warn_val.is_finite() && self.down_warn_val > 0.0) {

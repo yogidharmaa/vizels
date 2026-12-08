@@ -104,23 +104,39 @@ export function forgetAutoPlace() {
   }
 }
 
-/** Town name for coordinates (cached per ~1 km cell); empty when unknown. */
-async function placeName(lat: number, lon: number, lang: Lang): Promise<string> {
-  const key = `${NAME_KEY}${lang}.${lat},${lon}`;
-  const cached = load<string>(key);
-  if (cached) return cached;
+/** Looks a town name up for coordinates; empty when unknown. */
+export type NameLookup = (lat: number, lon: number, lang: Lang) => Promise<string>;
+
+/**
+ * Browser fallback. The installed app uses the Rust `place_name` command instead, because
+ * BigDataCloud answers 503 to the webview's `tauri.localhost` origin (only dev's localhost works).
+ */
+const fetchName: NameLookup = async (lat, lon, lang) => {
   try {
     const res = await fetch(
       `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=${lang}`,
     );
     if (!res.ok) return '';
     const b = (await res.json()) as { city?: string; locality?: string; principalSubdivision?: string };
-    const name = (b.city || b.locality || b.principalSubdivision || '').trim();
-    if (name) store(key, name);
-    return name;
+    return (b.city || b.locality || b.principalSubdivision || '').trim();
   } catch {
     return '';
   }
+};
+
+/** Town name for coordinates (cached per ~1 km cell); empty when unknown. */
+async function placeName(lat: number, lon: number, lang: Lang, lookup: NameLookup): Promise<string> {
+  const key = `${NAME_KEY}${lang}.${lat},${lon}`;
+  const cached = load<string>(key);
+  if (cached) return cached;
+  let name = '';
+  try {
+    name = (await lookup(lat, lon, lang)).trim();
+  } catch {
+    name = '';
+  }
+  if (name) store(key, name);
+  return name;
 }
 
 /** Rough position from the public IP address. */
@@ -138,7 +154,11 @@ async function ipPosition(): Promise<[number, number] | null> {
  * Finds the place automatically. `windows` asks Windows location services
  * (fails when location is off for desktop apps, or outside Windows).
  */
-export async function locateAuto(lang: Lang, windows: () => Promise<[number, number]>): Promise<Place | null> {
+export async function locateAuto(
+  lang: Lang,
+  windows: () => Promise<[number, number]>,
+  lookup: NameLookup = fetchName,
+): Promise<Place | null> {
   let pos: [number, number] | null = null;
   let source: PlaceSource = 'windows';
   try {
@@ -150,7 +170,7 @@ export async function locateAuto(lang: Lang, windows: () => Promise<[number, num
     source = 'ip';
     const cached = load<Place & { at: number }>(AUTO_KEY);
     if (cached && cached.source === 'ip' && Date.now() - cached.at < IP_TTL) {
-      const name = cached.name || (await placeName(cached.lat, cached.lon, lang));
+      const name = cached.name || (await placeName(cached.lat, cached.lon, lang, lookup));
       return { name, lat: cached.lat, lon: cached.lon, source: 'ip' };
     }
     pos = await ipPosition();
@@ -161,7 +181,7 @@ export async function locateAuto(lang: Lang, windows: () => Promise<[number, num
   // The name lookup can fail for a moment; keep the name already known for this same spot meanwhile.
   const prev = load<Place & { at: number }>(AUTO_KEY);
   const known = prev && prev.lat === lat && prev.lon === lon ? prev.name : '';
-  const place: Place = { name: (await placeName(lat, lon, lang)) || known, lat, lon, source };
+  const place: Place = { name: (await placeName(lat, lon, lang, lookup)) || known, lat, lon, source };
   store(AUTO_KEY, { ...place, at: Date.now() });
   return place;
 }

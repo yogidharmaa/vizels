@@ -6,6 +6,13 @@
   import { fmtClock, fmtSpan, fmtTimer, startOfDay } from '../lib/format';
   import { addDays, eventEnd, nextEvent } from '../lib/agenda';
   import { evVars } from '../lib/evcolor';
+  import {
+    FULL_ASPECT,
+    HEADER_ASPECT,
+    autoContrast,
+    freezeFirstFrame,
+    sampleImageLuma,
+  } from '../lib/homebg';
   import { fmtDue, fmtDuration, fmtLongDate, fmtWhen, googleErrorText } from '../lib/i18n';
   import type { IconName } from '../lib/icons';
   import { weatherIcon, weatherLabel } from '../lib/weather';
@@ -105,83 +112,171 @@
     !!i.joinUrl &&
     store.now >= i.at - store.settings.joinLeadMinutes * 60_000 &&
     store.now < Math.max(i.end ?? i.at, i.at + 60_000);
+
+  // Optional Home background photo / animated GIF (Settings → Look) with automatic contrast.
+  const bg = $derived(store.homeBg);
+  const bgScope = $derived(store.settings.homeBgScope);
+  const hasBanner = $derived(!!bg && bgScope === 'header');
+  const hasFull = $derived(!!bg && bgScope === 'full');
+  const bgX = $derived(store.settings.homeBgX);
+  const bgY = $derived(store.settings.homeBgY);
+  const bgZoom = $derived(store.settings.homeBgZoom);
+  let bgLuma = $state(0.45);
+  let frozenGif = $state<string | null>(null);
+  let frozenFor = '';
+  let bgImg: HTMLImageElement | undefined = $state();
+  const ac = $derived(autoContrast(bgLuma));
+  const bgSrc = $derived(
+    bg && bg.mime === 'image/gif' && store.settings.reduceMotion && frozenGif && frozenFor === bg.dataUrl
+      ? frozenGif
+      : (bg?.dataUrl ?? ''),
+  );
+
+  function updateBgMetrics() {
+    const el = bgImg;
+    if (!bg || !el || !el.complete || !el.naturalWidth) return;
+    bgLuma = sampleImageLuma(el, bgX, bgY, bgZoom, bgScope === 'full' ? FULL_ASPECT : HEADER_ASPECT);
+    if (bg.mime === 'image/gif' && store.settings.reduceMotion && frozenFor !== bg.dataUrl) {
+      frozenGif = freezeFirstFrame(el);
+      frozenFor = bg.dataUrl;
+    }
+  }
+
+  $effect(() => {
+    const cur = bg;
+    void bgScope;
+    void bgX;
+    void bgY;
+    void bgZoom;
+    if (!cur) {
+      frozenGif = null;
+      frozenFor = '';
+      return;
+    }
+    if (!store.settings.reduceMotion) {
+      frozenGif = null;
+      frozenFor = '';
+    }
+    updateBgMetrics();
+  });
 </script>
 
-<div class="page">
-  <header class="ph">
-    <span class="pt">{t('page.home')}</span>
-    <span class="hbtns">
-      <IconButton icon="sync" title={t('home.refresh')} size={26} spin={store.refreshing} onclick={() => store.refreshAll()} />
-      <IconButton icon="gear" title={t('btn.settings')} size={26} onclick={() => store.enterSettings()} />
-      <!-- Quit sits in plain sight (also in the tray and Settings). -->
-      <IconButton icon="power" title={t('set.quit')} size={26} danger onclick={() => store.askQuit()} />
-    </span>
-  </header>
+<div
+  class="page"
+  class:has-bg={!!bg}
+  class:has-full={hasFull}
+  style:--bg-dim={ac.dim}
+  style:--bg-top={ac.top}
+  style:--card-a={ac.card}
+>
+  {#if hasFull && bg}
+    <div class="bg-layer full" aria-hidden="true">
+      <img
+        bind:this={bgImg}
+        src={bgSrc}
+        alt=""
+        draggable="false"
+        style:object-position="{bgX}% {bgY}%"
+        style:transform="scale({bgZoom})"
+        style:transform-origin="{bgX}% {bgY}%"
+        onload={updateBgMetrics}
+      />
+      <span class="bg-scrim full"></span>
+    </div>
+  {/if}
 
-  <div class="clock">
-    <span class="big num">{fmtClock(store.now)}</span>
-    <span class="date">
-      {long.weekday}<br />{long.date}
-      {#if agendaOn}
-        <button type="button" class="agp" title={t('home.agendaOpen')} aria-label="{t('home.agendaOpen')}: {agendaText}" onclick={() => store.goPage('calendar')}>
-          {#if store.google.connected}<GCal size={12} />{:else}<Icon name="calendar" size={12} stroke={2.3} />{/if}
-          <span class="num">{agendaText}</span>
-          {#if agendaDots.length}
-            <span class="agd" aria-hidden="true">{#each agendaDots as c, i (i)}<i style:background={c}></i>{/each}</span>
-          {/if}
-          <Icon name="chevron" size={10} stroke={2.6} />
-        </button>
-      {:else if !store.google.connected && (store.settings.calendarEnabled || store.settings.tasksEnabled)}
-        <!-- Not signed in (new user): the way in is right here, no need to dig through Settings. -->
-        <span class="cnrow">
+  <div class="hero" class:themed={hasBanner}>
+    {#if hasBanner && bg}
+      <div class="bg-layer" aria-hidden="true">
+        <img
+          bind:this={bgImg}
+          src={bgSrc}
+          alt=""
+          draggable="false"
+          style:object-position="{bgX}% {bgY}%"
+          style:transform="scale({bgZoom})"
+          style:transform-origin="{bgX}% {bgY}%"
+          onload={updateBgMetrics}
+        />
+        <span class="bg-scrim"></span>
+      </div>
+    {/if}
+
+    <header class="ph">
+      <span class="pt">{t('page.home')}</span>
+      <span class="hbtns">
+        <IconButton icon="sync" title={t('home.refresh')} size={26} spin={store.refreshing} onclick={() => store.refreshAll()} />
+        <IconButton icon="gear" title={t('btn.settings')} size={26} onclick={() => store.enterSettings()} />
+        <!-- Quit sits in plain sight (also in the tray and Settings). -->
+        <IconButton icon="power" title={t('set.quit')} size={26} danger onclick={() => store.askQuit()} />
+      </span>
+    </header>
+
+    <div class="clock">
+      <span class="big num">{fmtClock(store.now)}</span>
+      <span class="date">
+        {long.weekday}<br />{long.date}
+        {#if agendaOn}
+          <button type="button" class="agp" title={t('home.agendaOpen')} aria-label="{t('home.agendaOpen')}: {agendaText}" onclick={() => store.goPage('calendar')}>
+            {#if store.google.connected}<GCal size={12} />{:else}<Icon name="calendar" size={12} stroke={2.3} />{/if}
+            <span class="num">{agendaText}</span>
+            {#if agendaDots.length}
+              <span class="agd" aria-hidden="true">{#each agendaDots as c, i (i)}<i style:background={c}></i>{/each}</span>
+            {/if}
+            <Icon name="chevron" size={10} stroke={2.6} />
+          </button>
+        {:else if !store.google.connected && (store.settings.calendarEnabled || store.settings.tasksEnabled)}
+          <!-- Not signed in (new user): the way in is right here, no need to dig through Settings. -->
+          <span class="cnrow">
+            <button
+              type="button"
+              class="agp cn"
+              disabled={store.google.connecting}
+              title={store.google.error ? googleErrorText(store.lang, store.google.error) : t('home.connectHint')}
+              aria-label={t('home.connectHint')}
+              onclick={connectFromHome}
+            >
+              <span class="gplate" aria-hidden="true"><GoogleG size={11} /></span>
+              <span>{store.google.connecting ? t('set.connecting') : t('home.connect')}</span>
+              {#if !store.google.connecting}<Icon name="chevron" size={10} stroke={2.6} />{/if}
+            </button>
+            {#if store.google.connecting}
+              <button type="button" class="agp cn x" onclick={() => store.cancelConnectGoogle()}>{t('g.cancel')}</button>
+            {/if}
+          </span>
+        {/if}
+        {#if notifOn}
           <button
             type="button"
-            class="agp cn"
-            disabled={store.google.connecting}
-            title={store.google.error ? googleErrorText(store.lang, store.google.error) : t('home.connectHint')}
-            aria-label={t('home.connectHint')}
-            onclick={connectFromHome}
+            class="agp np"
+            class:has={snCount > 0 && snImpCount === 0}
+            class:imp={snImpCount > 0}
+            title={t('home.notifOpen')}
+            aria-label="{t('home.notifOpen')}: {notifText}{snImpCount > 0 ? ` · ★ ${snImpCount}` : ''}"
+            onclick={() => store.goPage('notifications')}
           >
-            <span class="gplate" aria-hidden="true"><GoogleG size={11} /></span>
-            <span>{store.google.connecting ? t('set.connecting') : t('home.connect')}</span>
-            {#if !store.google.connecting}<Icon name="chevron" size={10} stroke={2.6} />{/if}
+            <Icon name="inbox" size={11} stroke={2.3} />
+            <span class="num">{notifText}</span>
+            {#if snImpCount > 0}
+              <span class="npstar num">· <Icon name="starFill" size={9} />{snImpCount}</span>
+            {/if}
+            <Icon name="chevron" size={10} stroke={2.6} />
           </button>
-          {#if store.google.connecting}
-            <button type="button" class="agp cn x" onclick={() => store.cancelConnectGoogle()}>{t('g.cancel')}</button>
-          {/if}
-        </span>
-      {/if}
-      {#if notifOn}
-        <button
-          type="button"
-          class="agp np"
-          class:has={snCount > 0 && snImpCount === 0}
-          class:imp={snImpCount > 0}
-          title={t('home.notifOpen')}
-          aria-label="{t('home.notifOpen')}: {notifText}{snImpCount > 0 ? ` · ★ ${snImpCount}` : ''}"
-          onclick={() => store.goPage('notifications')}
-        >
-          <Icon name="inbox" size={11} stroke={2.3} />
-          <span class="num">{notifText}</span>
-          {#if snImpCount > 0}
-            <span class="npstar num">· <Icon name="starFill" size={9} />{snImpCount}</span>
-          {/if}
-          <Icon name="chevron" size={10} stroke={2.6} />
-        </button>
-      {/if}
-      {#if w}
-        <span
-          class="wx"
-          title={`${weatherLabel(w.code, store.lang)} · ${w.max}° / ${w.min}° · ${t('wx.rain', { n: w.rain })} · ${t(`wx.src.${w.source}`)}`}
-        >
-          <Icon name={weatherIcon(w.code, w.day)} size={14} stroke={2} />
-          <b class="num">{w.temp}°</b>
-          <span class="ellipsis"
-            >{weatherLabel(w.code, store.lang)} · {w.place || t('wx.here')}{w.source === 'city' ? '' : ` · ${t('wx.auto')}`}</span
+        {/if}
+        {#if w}
+          <span
+            class="wx"
+            title={`${weatherLabel(w.code, store.lang)} · ${w.max}° / ${w.min}° · ${t('wx.rain', { n: w.rain })} · ${t(`wx.src.${w.source}`)}`}
           >
-        </span>
-      {/if}
-    </span>
+            <Icon name={weatherIcon(w.code, w.day)} size={14} stroke={2} />
+            <b class="num">{w.temp}°</b>
+            <span class="ellipsis"
+              >{weatherLabel(w.code, store.lang)} · {w.place || t('wx.here')}{w.source === 'city' ? '' : ` · ${t('wx.auto')}`}</span
+            >
+          </span>
+        {/if}
+      </span>
+    </div>
   </div>
 
   <div class="mid scroll">
@@ -301,6 +396,153 @@
 </div>
 
 <style>
+  .hero {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: none;
+  }
+  .hero.themed {
+    position: relative;
+    overflow: hidden;
+    margin: -16px -22px -10px;
+    padding: 16px 22px 26px;
+  }
+  .hero.themed > :not(.bg-layer),
+  .page.has-full > :not(.bg-layer) {
+    position: relative;
+    z-index: 1;
+  }
+  .page.has-full {
+    position: relative;
+    overflow: hidden;
+  }
+  .bg-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .bg-layer img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .bg-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, var(--bg-top, 0.5)) 0%,
+      rgba(0, 0, 0, var(--bg-dim, 0.4)) 44%,
+      rgba(0, 0, 0, min(0.96, calc(var(--bg-dim, 0.4) + 0.26))) 76%,
+      #000 100%
+    );
+  }
+  .bg-scrim.full {
+    background: linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, var(--bg-top, 0.5)) 0%,
+      rgba(0, 0, 0, var(--bg-dim, 0.4)) 32%,
+      rgba(0, 0, 0, min(0.9, calc(var(--bg-dim, 0.4) + 0.16))) 72%,
+      rgba(0, 0, 0, 0.94) 94%,
+      #000 100%
+    );
+  }
+
+  /* Automatic readability lift whenever a custom Home photo / GIF is active. */
+  .has-bg .pt {
+    color: rgba(255, 255, 255, 0.9);
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.88);
+  }
+  .has-bg .big {
+    color: #fff;
+    text-shadow:
+      0 2px 14px rgba(0, 0, 0, 0.82),
+      0 1px 2px rgba(0, 0, 0, 0.9);
+  }
+  .has-bg .date,
+  .has-bg .wx {
+    color: rgba(244, 244, 245, 0.9);
+    text-shadow: 0 1px 9px rgba(0, 0, 0, 0.92);
+  }
+  .has-bg .hbtns :global(button:not(.danger)) {
+    background: rgba(8, 8, 12, 0.48);
+    backdrop-filter: blur(8px);
+  }
+  .has-bg .hbtns :global(button:not(.danger):hover) {
+    background: rgba(24, 24, 30, 0.72);
+  }
+  .has-bg .hbtns :global(button.danger) {
+    background: rgba(64, 14, 18, 0.62);
+    backdrop-filter: blur(8px);
+  }
+  .has-bg .agp {
+    background: rgba(6, 32, 29, 0.66);
+    box-shadow:
+      inset 0 0 0 1px rgba(45, 212, 191, 0.44),
+      0 2px 10px rgba(0, 0, 0, 0.36);
+    backdrop-filter: blur(10px);
+  }
+  .has-bg .agp:hover {
+    background: rgba(10, 48, 43, 0.78);
+  }
+  .has-bg .agp.cn {
+    background: rgba(12, 26, 54, 0.7);
+    box-shadow:
+      inset 0 0 0 1px rgba(96, 165, 250, 0.46),
+      0 2px 10px rgba(0, 0, 0, 0.36);
+  }
+  .has-bg .agp.np {
+    background: rgba(10, 10, 14, 0.62);
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.2),
+      0 2px 10px rgba(0, 0, 0, 0.36);
+    color: rgba(244, 244, 245, 0.9);
+  }
+  .has-bg .agp.np.has {
+    background: rgba(8, 28, 42, 0.68);
+    box-shadow:
+      inset 0 0 0 1px rgba(56, 189, 248, 0.44),
+      0 2px 10px rgba(0, 0, 0, 0.36);
+    color: #e0f2fe;
+  }
+  .has-bg .agp.np.imp {
+    background: rgba(34, 26, 6, 0.72);
+    box-shadow:
+      inset 0 0 0 1px rgba(250, 204, 21, 0.46),
+      0 2px 10px rgba(0, 0, 0, 0.36);
+    color: #fef08a;
+  }
+
+  /* Frosted glass cards for Full Home background mode. */
+  .has-full .item,
+  .has-full .mini,
+  .has-full .more-pill {
+    background: rgba(10, 10, 14, var(--card-a, 0.72));
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+    backdrop-filter: blur(12px);
+  }
+  .has-full .row:hover,
+  .has-full button.mini:hover,
+  .has-full .more-pill:hover {
+    background: rgba(24, 24, 32, min(0.92, calc(var(--card-a, 0.72) + 0.12)));
+  }
+  .has-full .tag,
+  .has-full .clear,
+  .has-full .none {
+    color: rgba(244, 244, 245, 0.74);
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.92);
+  }
+  .has-full .seeall {
+    color: #5eead4;
+  }
+  .has-full .nx:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
   .clock {
     display: flex;
     align-items: center;

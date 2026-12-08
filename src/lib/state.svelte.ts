@@ -13,6 +13,8 @@ import type {
   Attachment,
   AttachmentDraft,
   GoogleData,
+  HomeBgPayload,
+  HomeBgScope,
   IcalData,
   IcalFeed,
   TaskItem,
@@ -93,6 +95,10 @@ export const DEFAULT_SETTINGS: Settings = {
   faceRight: 'next',
   pages: ['home', 'notifications', 'reminders', 'calendar', 'media', 'timer', 'speed'],
   reduceMotion: false,
+  homeBgScope: 'header',
+  homeBgX: 50,
+  homeBgY: 50,
+  homeBgZoom: 1,
   alertPulse: true,
   alertPopup: true,
   downWarnVal: 5,
@@ -306,6 +312,10 @@ function cleanSettings(s: Settings): Settings {
     ...s,
     downWarnVal: num(s.downWarnVal, DEFAULT_SETTINGS.downWarnVal),
     upWarnVal: num(s.upWarnVal, DEFAULT_SETTINGS.upWarnVal),
+    homeBgScope: s.homeBgScope === 'full' ? 'full' : 'header',
+    homeBgX: clamp(num(s.homeBgX, 50), 0, 100),
+    homeBgY: clamp(num(s.homeBgY, 50), 0, 100),
+    homeBgZoom: clamp(num(s.homeBgZoom, 1), 1, 2.5),
     snoozeMinutes: num(s.snoozeMinutes, DEFAULT_SETTINGS.snoozeMinutes),
     reminderLeads: normalizeLeads(Array.isArray(s.reminderLeads) ? s.reminderLeads : []),
     calendarLeadMinutes: num(s.calendarLeadMinutes, DEFAULT_SETTINGS.calendarLeadMinutes),
@@ -375,6 +385,7 @@ class Store {
   gdata = $state.raw<GoogleData>({ events: [], tasks: [], calendars: [], taskLists: [] });
   ical = $state.raw<IcalData>({ feeds: [], events: [], lastSync: null });
   sysnotif = $state.raw<SysNotifSnapshot>({ access: 'unspecified', items: [], error: null });
+  homeBg = $state.raw<HomeBgPayload | null>(null);
   report = $state.raw<UsageReport | null>(null);
   timer = $state.raw<TimerView>(EMPTY_TIMER);
   art = $state.raw<MediaArt>({ key: '', url: null });
@@ -667,7 +678,7 @@ class Store {
     this.booted = true;
     await this.listen();
 
-    const [settings, info, snap, acts, rems, gs, gd, ic, sn, timer, art, lyrics] = await Promise.allSettled([
+    const [settings, info, snap, acts, rems, gs, gd, ic, sn, timer, art, lyrics, hbg] = await Promise.allSettled([
       api.settingsGet(),
       api.notchInfo(),
       api.speedSnapshot(),
@@ -680,6 +691,7 @@ class Store {
       api.timerGet(),
       api.mediaArt(),
       api.lyricsGet(),
+      api.homeBgGet(),
     ]);
     if (settings.status === 'fulfilled') {
       this.settings = settings.value;
@@ -704,6 +716,7 @@ class Store {
     if (timer.status === 'fulfilled') this.timer = timer.value;
     if (art.status === 'fulfilled') this.art = art.value;
     if (lyrics.status === 'fulfilled') this.lyrics = lyrics.value;
+    if (hbg.status === 'fulfilled') this.homeBg = hbg.value;
     if (acts.status === 'fulfilled') for (const a of acts.value) this.onUpsert(a);
 
     this.startClock();
@@ -1532,6 +1545,59 @@ class Store {
     }
   }
 
+  /** Settings → Look: pick a PNG / JPG / WebP / GIF into staging for live crop preview before Apply. */
+  async pickHomeBg(): Promise<HomeBgPayload | null> {
+    this.dialogOpen = true;
+    try {
+      return await api.homeBgPick();
+    } finally {
+      this.dialogOpen = false;
+      api.notchFocus().catch(() => {});
+    }
+  }
+
+  /** Commits staged photo/GIF (when `commitFile`) and saves its non-destructive crop right away. */
+  async applyHomeBg(
+    crop: { scope: HomeBgScope; x: number; y: number; zoom: number },
+    commitFile: boolean,
+  ): Promise<boolean> {
+    if (commitFile) {
+      const saved = await api.homeBgCommit();
+      if (saved) this.homeBg = saved;
+    }
+    const patch: Partial<Settings> = {
+      homeBgScope: crop.scope,
+      homeBgX: crop.x,
+      homeBgY: crop.y,
+      homeBgZoom: crop.zoom,
+    };
+    const ok = await this.saveNow(patch);
+    if (ok) {
+      this.sform.homeBgScope = crop.scope;
+      this.sform.homeBgX = crop.x;
+      this.sform.homeBgY = crop.y;
+      this.sform.homeBgZoom = crop.zoom;
+    }
+    return ok;
+  }
+
+  discardHomeBgStaging() {
+    api.homeBgDiscard().catch(() => {});
+  }
+
+  async clearHomeBg(): Promise<void> {
+    try {
+      await api.homeBgClear();
+      this.homeBg = null;
+      await this.saveNow({ homeBgX: 50, homeBgY: 50, homeBgZoom: 1 });
+      this.sform.homeBgX = 50;
+      this.sform.homeBgY = 50;
+      this.sform.homeBgZoom = 1;
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   /** The shortcut recorder releases the global shortcuts while it listens. */
   pauseShortcuts(paused: boolean) {
     api.shortcutsPause(paused).catch(() => {});
@@ -2329,7 +2395,7 @@ class Store {
     const sameKind = this.weather && (this.weather.source === 'city') === !!city;
     if (!sameKind) this.weather = null;
     try {
-      const place = city ? await geocode(city, this.lang) : await locateAuto(this.lang, () => api.locationGet());
+      const place = city ? await geocode(city, this.lang) : await locateAuto(this.lang, () => api.locationGet(), api.placeName);
       if (seq !== this.wxSeq) return;
       if (!place) {
         this.weather = null;

@@ -9,6 +9,7 @@ import type {
   GoogleData,
   GoogleStatus,
   HitRect,
+  HomeBgPayload,
   IcalData,
   IcalFeed,
   LyricsData,
@@ -81,6 +82,7 @@ export const api = {
   updateInstall: () => invoke<void>('update_install'),
   /** Windows location as [lat, lon]; rejects when location is off. */
   locationGet: () => invoke<[number, number]>('location_get'),
+  placeName: (lat: number, lon: number, lang: string) => invoke<string>('place_name', { lat, lon, lang }),
   attachmentReveal: (id: number) => invoke<void>('attachment_reveal', { id }),
   attachmentRelink: (id: number, kind: string) => invoke<Attachment | null>('attachment_relink', { id, kind }),
   attachmentRemove: (id: number) => invoke<void>('attachment_remove', { id }),
@@ -169,6 +171,12 @@ export const api = {
   sysnotifFocus: (appKey: string, appName: string) => invoke<boolean>('sysnotif_focus', { appKey, appName }),
   sysnotifReply: (id: number, appKey: string, sender: string, body: string, text: string) =>
     invoke<ReplyResult>('sysnotif_reply', { id, appKey, sender, body, text }),
+
+  homeBgGet: () => invoke<HomeBgPayload | null>('home_bg_get'),
+  homeBgPick: () => invoke<HomeBgPayload | null>('home_bg_pick'),
+  homeBgCommit: () => invoke<HomeBgPayload | null>('home_bg_commit'),
+  homeBgDiscard: () => invoke<void>('home_bg_discard'),
+  homeBgClear: () => invoke<void>('home_bg_clear'),
 };
 
 /** Subscribes to a backend event and unwraps its payload. */

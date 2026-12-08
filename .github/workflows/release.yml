@@ -93,26 +93,16 @@ jobs:
 
             ## What's new in __VERSION__
 
-            **Calendar & Tasks**
-            - Event and task forms keep separate drafts. Switching tabs no longer discards what you typed, and saving one asks about the other draft.
-            - Incoming notifications and alerts no longer wipe a form you're filling in.
-            - Smoother "discard changes" confirmation card.
+            **Home Theme (Photo & Animated GIF)**
+            - Customize Home with a PNG, JPG, WebP, or animated GIF (up to 10 MB) in Settings → Look.
+            - Choose between **Top banner** (smooth fade into black above Up Next) or **Full page** (frosted glass cards).
+            - Interactive drag-crop & zoom preview with automatic contrast adjustment before applying (GIF animation stays intact).
 
             **Notch**
-            - While music plays without lyrics, the notch rotates between the song, clock, agenda, weather and more. Order and display time are configurable in Settings → Look.
-            - A new song waits for its turn instead of abruptly replacing the widget on screen.
-            - Refined clock widget, and fixed margins so text is no longer clipped.
-            - The notch position option is removed: Vizels always sits at top center.
+            - Fixed the 1 px vertical hairline seam between the notch and its curved shoulders.
 
-            **Home**
-            - Dismissed notifications slide away to the right (Clear all staggers them).
-
-            **Google**
-            - Google sign-in moved to Settings → General, plus a "Connect Google" button on Home for new users.
-            - Waiting for the browser login can now be cancelled, so it no longer hangs if you close the tab.
-
-            **Fixes**
-            - Very fast scrolling no longer breaks the layout (from 1.0.6).
+            **Weather**
+            - Fixed the place name showing "Your area" in the installed app (it only worked when running from source). The name is now looked up reliably; temperature and conditions are unchanged.
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true

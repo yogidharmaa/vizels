@@ -126,6 +126,11 @@ export const ICONS = {
   search: [{ c: [10.6, 10.6, 6.2] }, { d: 'M15.2 15.2l4.8 4.8' }],
   reply: [{ d: 'M9 7L4 12l5 5' }, { d: 'M4 12h10a5.5 5.5 0 0 1 5.5 5.5V18.5' }],
   send: [{ d: 'M20.2 12L4.2 4.8l3.2 7.2-3.2 7.2L20.2 12Z' }, { d: 'M7.4 12h6.2' }],
+  image: [
+    { d: 'M5.2 4.8h13.6a1.8 1.8 0 0 1 1.8 1.8v10.8a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8V6.6a1.8 1.8 0 0 1 1.8-1.8Z' },
+    { c: [8.8, 9.6, 1.5], fill: true },
+    { d: 'M4.2 17.4l5.2-5 3.6 3.4 2.6-2.4 4.2 4' },
+  ],
 } satisfies Record<string, Shape[]>;
 
 export type IconName = keyof typeof ICONS;

@@ -12,6 +12,7 @@ import { locateAuto, roundCoord, weatherIcon, weatherLabel } from '../src/lib/we
 import { addDays, addMonths, dayKey, eventEnd, indexByDay, inSyncWindow, mergeEvents, monthGrid, nextEvent, rangeOf, sameMonth, weekDays, weekStart } from '../src/lib/agenda';
 import { EVENT_COLORS, EVENT_COLORS_ROW1, colorName, evVars, inkOn, luminance, normHex } from '../src/lib/evcolor';
 import { MAX_LEAD_MIN, MAX_REMINDERS, addLead, invalidLeads, maxLeadFor, normalizeLeads, removeLead, shortLead, splitLead, toMinutes } from '../src/lib/remind';
+import { autoContrast, clampPan, clampZoom, dragToPan, fmtBgSize, visibleCropRect } from '../src/lib/homebg';
 import type { Activity, CalEvent, Repeat } from '../src/lib/types';
 
 declare const process: { exitCode?: number };
@@ -340,6 +341,16 @@ async function weatherTests() {
   const again = await locateAuto('id', off);
   check('auto: IP guess cached', again?.source === 'ip' && calls.length === 0, calls.join(' '));
 
+  // The installed app looks the name up through Rust (BigDataCloud 503s the webview's tauri.localhost origin).
+  mem.clear();
+  calls.length = 0;
+  const viaRust = await locateAuto('id', async () => [-7.2575, 112.7521], async () => 'Surabaya');
+  check('auto: name from injected lookup, no webview fetch', viaRust?.name === 'Surabaya' && !calls.some((u) => u.includes('bigdatacloud')), calls.join(' '));
+  const failing = await locateAuto('id', async () => [-1.2, 116.8], async () => {
+    throw new Error('503');
+  });
+  check('auto: failed name lookup keeps weather alive, name empty', failing?.name === '' && failing.lat === -1.2, JSON.stringify(failing));
+
   check('round coord', roundCoord(-6.594449) === -6.59 && roundCoord(106.7892) === 106.79);
   check('weather icon/label', weatherIcon(0, false) === 'moon' && weatherLabel(61, 'id') === 'Hujan' && weatherLabel(2, 'en') === 'Partly cloudy');
 }
@@ -497,6 +508,27 @@ function ambientTests() {
   check('ambient: a clock set back (negative elapsed) still lands on a widget', ['song', 'clock', 'weather'].includes(at(-1_000)));
 }
 ambientTests();
+
+// ----------------------------------------------------------------- Home background theme
+function homeBgTests() {
+  const dark = autoContrast(0.08);
+  const mid = autoContrast(0.45);
+  const bright = autoContrast(0.95);
+  check('autoContrast: dark < mid < bright dim', dark.dim < mid.dim && mid.dim < bright.dim);
+  check('autoContrast: tones classified accurately', dark.tone === 'dark' && mid.tone === 'mid' && bright.tone === 'bright');
+  check('autoContrast: card alpha stays readable', dark.card >= 0.58 && bright.card <= 0.85 && bright.card > dark.card);
+  check('clampPan & clampZoom: bounds + NaN defaults', clampPan(-10) === 0 && clampPan(140) === 100 && clampPan(NaN) === 50 && clampZoom(0.4) === 1 && clampZoom(4) === 2.5 && clampZoom(NaN) === 1);
+  // Square 1000x1000 inside 2:1 banner (400x200) at zoom 1 -> covers full width, 500px tall slice.
+  const top = visibleCropRect(1000, 1000, 400, 200, 50, 0, 1);
+  const bot = visibleCropRect(1000, 1000, 400, 200, 50, 100, 1);
+  check('visibleCropRect: top & bottom edges never exceed image', top.sy === 0 && Math.abs(top.sh - 500) < 0.01 && Math.abs(bot.sy - 500) < 0.01 && Math.abs(bot.sy + bot.sh - 1000) < 0.01);
+  const z2 = visibleCropRect(1000, 1000, 400, 200, 100, 100, 2);
+  check('visibleCropRect: zoom 2x at bottom-right stays clamped flush', Math.abs(z2.sx + z2.sw - 1000) < 0.01 && Math.abs(z2.sy + z2.sh - 1000) < 0.01);
+  const panned = dragToPan(50, 50, 0, -100, 400, 200, 1000, 1000, 1);
+  check('dragToPan: dragging up shifts vertical crop down (toward 100%)', panned.y === 100 && panned.x === 50);
+  check('fmtBgSize: KB and MB formatting', fmtBgSize(512 * 1024) === '512 KB' && fmtBgSize(2.5 * 1024 * 1024) === '2.5 MB');
+}
+homeBgTests();
 
 void weatherTests()
   .catch((e) => check('weather tests ran', false, String(e)))

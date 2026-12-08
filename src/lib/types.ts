@@ -14,6 +14,7 @@ export type Position = 'top' | 'top-float' | 'top-right' | 'bottom' | 'free';
 export type FaceLeft = 'clockDate' | 'clock' | 'speed' | 'today';
 export type FaceRight = 'next' | 'speed' | 'today' | 'none';
 export type LyricsSource = 'both' | 'lrclib' | 'local';
+export type HomeBgScope = 'header' | 'full';
 export type ViewName =
   | 'splash'
   | 'welcome'
@@ -48,6 +49,10 @@ export interface Settings {
   faceRight: FaceRight;
   pages: PageId[];
   reduceMotion: boolean;
+  homeBgScope: HomeBgScope;
+  homeBgX: number;
+  homeBgY: number;
+  homeBgZoom: number;
 
   alertPulse: boolean;
   alertPopup: boolean;
@@ -311,6 +316,13 @@ export interface ReplyResult {
   method: 'toast' | 'action_center' | 'fallback' | string;
   copied: boolean;
   reason: string | null;
+}
+
+export interface HomeBgPayload {
+  dataUrl: string;
+  fileName: string;
+  mime: string;
+  bytes: number;
 }
 
 export interface NotchInfo {

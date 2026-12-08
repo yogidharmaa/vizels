@@ -232,6 +232,12 @@ pub fn run() {
             commands::sysnotif_apps,
             commands::sysnotif_focus,
             commands::sysnotif_reply,
+            commands::place_name,
+            commands::home_bg_get,
+            commands::home_bg_pick,
+            commands::home_bg_commit,
+            commands::home_bg_discard,
+            commands::home_bg_clear,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Vizels")

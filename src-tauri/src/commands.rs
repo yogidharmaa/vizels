@@ -410,6 +410,52 @@ pub async fn location_get() -> Result<(f64, f64), String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Town name for (rounded) coordinates, empty when unknown.
+///
+/// Done here and not with `fetch` in the webview: BigDataCloud answers 503 to the release
+/// build's `tauri.localhost` origin (it only accepts `localhost:1420` in dev / no Origin).
+#[tauri::command]
+pub async fn place_name(lat: f64, lon: f64, lang: String) -> String {
+    if !(lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)) {
+        return String::new();
+    }
+    #[derive(serde::Deserialize)]
+    struct Rev {
+        #[serde(default)]
+        city: String,
+        #[serde(default)]
+        locality: String,
+        #[serde(default, rename = "principalSubdivision")]
+        principal_subdivision: String,
+    }
+    let lang = if lang == "id" { "id" } else { "en" };
+    let url = format!(
+        "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat}&longitude={lon}&localityLanguage={lang}"
+    );
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("Vizels/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default()
+    });
+    let Ok(resp) = client.get(url).send().await else {
+        return String::new();
+    };
+    if !resp.status().is_success() {
+        return String::new();
+    }
+    let Ok(b) = resp.json::<Rev>().await else {
+        return String::new();
+    };
+    [b.city, b.locality, b.principal_subdivision]
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
 /// Opens an attachment that is still in the reminder form (not saved yet).
 #[tauri::command]
 pub fn attachment_open_target(
@@ -736,4 +782,219 @@ pub async fn sysnotif_reply(
     })
     .await
     .map_err(util::err)?
+}
+
+// ------------------------------------------------------------------ home background theme
+
+const HOME_BG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const HOME_BG_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeBgPayload {
+    pub data_url: String,
+    pub file_name: String,
+    pub mime: String,
+    pub bytes: u64,
+}
+
+fn home_bg_mime(ext: &str, bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    // Check magic bytes first so misnamed or corrupt files are rejected cleanly.
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("png", "image/png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    let _ = ext;
+    None
+}
+
+fn home_bg_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(util::err)?;
+    std::fs::create_dir_all(&dir).map_err(util::err)?;
+    Ok(dir)
+}
+
+fn remove_home_bg_prefix(dir: &std::path::Path, stem: &str) {
+    for ext in HOME_BG_EXTS {
+        let p = dir.join(format!("{stem}.{ext}"));
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn read_home_bg_file(path: &std::path::Path, display_name: Option<String>) -> Result<HomeBgPayload, String> {
+    let meta = std::fs::metadata(path).map_err(util::err)?;
+    if !meta.is_file() {
+        return Err("bad_format".into());
+    }
+    let len = meta.len();
+    if len == 0 {
+        return Err("bad_format".into());
+    }
+    if len > HOME_BG_MAX_BYTES {
+        return Err("too_large".into());
+    }
+    let bytes = std::fs::read(path).map_err(util::err)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (_, mime) = home_bg_mime(&ext, &bytes).ok_or_else(|| "bad_format".to_string())?;
+    let file_name = display_name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| format!("home-bg.{ext}"));
+    Ok(HomeBgPayload {
+        data_url: format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
+        file_name,
+        mime: mime.to_string(),
+        bytes: bytes.len() as u64,
+    })
+}
+
+/// Loads the active saved Home background image/GIF from `%APPDATA%` (if any).
+#[tauri::command]
+pub async fn home_bg_get(app: AppHandle) -> Option<HomeBgPayload> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.path().app_data_dir().ok()?;
+        let label = app
+            .state::<AppState>()
+            .db
+            .lock()
+            .ok()
+            .and_then(|c| db::kv_get(&c, "home_bg_name"));
+        for ext in HOME_BG_EXTS {
+            let p = dir.join(format!("home-bg.{ext}"));
+            if p.is_file() {
+                return read_home_bg_file(&p, label).ok();
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Opens a native picker for PNG / JPG / WebP / GIF, validates & stages it inside AppData
+/// so the user can live-preview and drag-crop before applying (preserves animated GIFs).
+#[tauri::command]
+pub async fn home_bg_pick(app: AppHandle) -> Result<Option<HomeBgPayload>, String> {
+    let picked = file_dialog(&app)
+        .add_filter("Images & GIF", &["png", "jpg", "jpeg", "webp", "gif"])
+        .blocking_pick_file();
+    let Some(file) = picked else { return Ok(None) };
+    let src = file.into_path().map_err(util::err)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&src).map_err(util::err)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("bad_format".into());
+        }
+        if meta.len() > HOME_BG_MAX_BYTES {
+            return Err("too_large".into());
+        }
+        let bytes = std::fs::read(&src).map_err(util::err)?;
+        let (norm_ext, mime) = home_bg_mime("", &bytes).ok_or_else(|| "bad_format".to_string())?;
+        let dir = home_bg_dir(&app)?;
+        remove_home_bg_prefix(&dir, "home-bg.staging");
+        let dst = dir.join(format!("home-bg.staging.{norm_ext}"));
+        std::fs::write(&dst, &bytes).map_err(util::err)?;
+        let file_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.chars().take(120).collect::<String>())
+            .unwrap_or_else(|| format!("home-bg.{norm_ext}"));
+        if let Ok(conn) = app.state::<AppState>().db.lock() {
+            let _ = db::kv_set(&conn, "home_bg_staging_name", &file_name);
+        };
+        Ok(Some(HomeBgPayload {
+            data_url: format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
+            file_name,
+            mime: mime.to_string(),
+            bytes: bytes.len() as u64,
+        }))
+    })
+    .await
+    .map_err(util::err)?
+}
+
+/// Promotes the staged image/GIF into the active Home background (called on Apply).
+#[tauri::command]
+pub async fn home_bg_commit(app: AppHandle) -> Result<Option<HomeBgPayload>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = home_bg_dir(&app)?;
+        let mut staged: Option<(&'static str, std::path::PathBuf)> = None;
+        for ext in HOME_BG_EXTS {
+            let p = dir.join(format!("home-bg.staging.{ext}"));
+            if p.is_file() {
+                staged = Some((ext, p));
+                break;
+            }
+        }
+        let Some((ext, src)) = staged else {
+            return Ok(None);
+        };
+        remove_home_bg_prefix(&dir, "home-bg");
+        let dst = dir.join(format!("home-bg.{ext}"));
+        std::fs::rename(&src, &dst)
+            .or_else(|_| {
+                std::fs::copy(&src, &dst)?;
+                let _ = std::fs::remove_file(&src);
+                Ok::<(), std::io::Error>(())
+            })
+            .map_err(util::err)?;
+        let name = app
+            .state::<AppState>()
+            .db
+            .lock()
+            .ok()
+            .and_then(|c| {
+                let n = db::kv_get(&c, "home_bg_staging_name");
+                if let Some(ref s) = n {
+                    let _ = db::kv_set(&c, "home_bg_name", s);
+                }
+                let _ = c.execute("DELETE FROM kv WHERE key = 'home_bg_staging_name'", []);
+                n
+            });
+        let payload = read_home_bg_file(&dst, name)?;
+        Ok(Some(payload))
+    })
+    .await
+    .map_err(util::err)?
+}
+
+/// Discards any unapplied preview image staged by `home_bg_pick`.
+#[tauri::command]
+pub fn home_bg_discard(app: AppHandle) {
+    if let Ok(dir) = app.path().app_data_dir() {
+        remove_home_bg_prefix(&dir, "home-bg.staging");
+    }
+    if let Ok(conn) = app.state::<AppState>().db.lock() {
+        let _ = conn.execute("DELETE FROM kv WHERE key = 'home_bg_staging_name'", []);
+    };
+}
+
+/// Removes the saved Home background photo/GIF (and any staging file).
+#[tauri::command]
+pub fn home_bg_clear(app: AppHandle) {
+    if let Ok(dir) = app.path().app_data_dir() {
+        remove_home_bg_prefix(&dir, "home-bg");
+        remove_home_bg_prefix(&dir, "home-bg.staging");
+    }
+    if let Ok(conn) = app.state::<AppState>().db.lock() {
+        let _ = conn.execute(
+            "DELETE FROM kv WHERE key IN ('home_bg_name', 'home_bg_staging_name')",
+            [],
+        );
+    };
 }
