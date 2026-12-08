@@ -41,6 +41,7 @@
   const up = $derived(speedParts(store.tick.up));
   const lyric = $derived(kind === 'media' ? store.compactLyric() : null);
   const lyricKey = $derived(lyric === null ? '' : `${store.lyricIndex()}`);
+  const lyricMs = $derived(lyric === null ? 0 : store.compactLyricDurationMs());
   const animate = $derived(store.info.visible && !s.reduceMotion);
   const dueMore = $derived(kind === 'due' ? Math.max(0, store.dueList.length - 1) : 0);
   const trackKey = $derived(store.mediaData?.trackKey ?? '');
@@ -148,7 +149,9 @@
               </span>
               {#if lyric !== null}
                 {#key lyricKey}
-                  <span class="ttl lyric ellipsis" in:lineIn>{lyric}</span>
+                  <span class="ttl lyric" in:lineIn>
+                    <Marquee text={lyric} active={animate} once durationMs={lyricMs} />
+                  </span>
                 {/key}
               {:else}
                 <!-- A new song slides the old title up and out. -->

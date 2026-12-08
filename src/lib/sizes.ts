@@ -19,6 +19,10 @@ export const COMPACT_H = 28;
 export const COMPACT_H_SLIM = 24;
 export const COMPACT_MIN = 120;
 export const COMPACT_MAX = 300;
+/** Extra width cap while synced lyrics are shown in the resting notch (fits inside the 540 px window). */
+export const COMPACT_LYRIC_MAX = 488;
+/** Hard visual cap inside the 540 px transparent window so 8 px shoulders never clip during spring overshoot. */
+export const NOTCH_MAX_W = 518;
 export const TUCKED: Size = { w: 72, h: 5, r: 3 };
 
 /** Starting sizes; views marked `measured` take their height from the content. */

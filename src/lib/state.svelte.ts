@@ -53,6 +53,7 @@ import { Peeker, alertDurationMs, alive, byPriority, isCountdown, pageOf, pickPr
 import {
   COMPACT_H,
   COMPACT_H_SLIM,
+  COMPACT_LYRIC_MAX,
   COMPACT_MAX,
   COMPACT_MIN,
   MEASURED,
@@ -1315,11 +1316,15 @@ class Store {
       }
       case 'media': {
         const slot = this.ambientSlot;
-        const text = slot !== 'song' ? this.ambientText(slot) : (this.compactLyric() ?? this.media?.title ?? '');
+        const lyric = slot === 'song' ? this.compactLyric() : null;
+        const isLyric = lyric !== null;
+        const text = slot !== 'song' ? this.ambientText(slot) : (lyric ?? this.media?.title ?? '');
         // padding 14 + 16 · gap 8 · equalizer 14, then the pane: a lead (cover / icon / dot, + its gap) and the text.
         // The clock has no lead but its bigger time, divider and caps weekday need a little extra.
         const lead = slot === 'clock' ? 8 : slot === 'speed' ? 0 : slot === 'agenda' ? 14 : 26;
-        return fitWidth(52 + lead + textWidth(text, FONT_COMPACT) + 6, 190, COMPACT_MAX);
+        const pad = isLyric ? 12 : 6;
+        const max = isLyric ? COMPACT_LYRIC_MAX : COMPACT_MAX;
+        return fitWidth(52 + lead + textWidth(text, FONT_COMPACT) + pad, 190, max);
       }
       default:
         return COMPACT_MIN;
@@ -2400,6 +2405,19 @@ class Store {
     const s = this.settings;
     if (!s.lyricsEnabled || !s.lyricsInNotch || !this.mediaData?.playing) return null;
     return this.lyricAt(0);
+  }
+
+  /** How long (ms) the active synced lyric line stays on screen, for pacing ultra-long marquee lines. */
+  compactLyricDurationMs(): number {
+    const lines = this.lyricLines;
+    const i = this.lyricIndex();
+    if (i < 0 || i >= lines.length) return 4500;
+    const cur = lines[i];
+    const next = lines[i + 1];
+    if (next && next.t > cur.t) return clamp(next.t - cur.t, 1800, 12_000);
+    const dur = this.mediaData?.durationMs ?? 0;
+    if (dur > cur.t) return clamp(dur - cur.t, 1800, 12_000);
+    return 4500;
   }
 
   /** Components showing synced lyrics keep a ≈5 Hz clock running. */

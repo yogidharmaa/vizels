@@ -7,7 +7,7 @@
   import { Spring } from 'svelte/motion';
   import { store } from '../lib/state.svelte';
   import { api } from '../lib/ipc';
-  import { MEASURED, PILL_GAP, maxHeight, SPRING_CALM, SPRING_H, SPRING_R, SPRING_W } from '../lib/sizes';
+  import { MEASURED, NOTCH_MAX_W, PILL_GAP, maxHeight, SPRING_CALM, SPRING_H, SPRING_R, SPRING_W } from '../lib/sizes';
   import { contentIn, contentOut } from '../lib/transitions';
   import { requestHitUpdate, setHitSource } from '../lib/hit';
   import Compact from './Compact.svelte';
@@ -27,14 +27,24 @@
   const h = new Spring(untrack(() => store.size.h), calm ? SPRING_CALM : SPRING_H);
   const r = new Spring(untrack(() => store.size.r), calm ? SPRING_CALM : SPRING_R);
 
+  const isLyricCompact = $derived(
+    store.view === 'compact' && store.compactKind === 'media' && store.compactLyric() !== null,
+  );
+
   $effect(() => {
     const s = store.size;
+    const smoothW = calm || isLyricCompact;
     untrack(() => {
+      // Gliding between lyric lines feels calmer with slightly higher damping (and avoids clipping the window).
+      w.stiffness = calm ? SPRING_CALM.stiffness : smoothW ? 0.14 : SPRING_W.stiffness;
+      w.damping = calm ? SPRING_CALM.damping : smoothW ? 0.8 : SPRING_W.damping;
       w.target = s.w;
       h.target = s.h;
       r.target = s.r;
     });
   });
+
+  const drawW = $derived(Math.min(w.current, NOTCH_MAX_W));
 
   // A little extra stretch when a peek gets pinned.
   $effect(() => {
@@ -129,14 +139,14 @@
   {#if !pill && !bottom && shoulder > 1}
     <i
       class="shoulder l"
-      style:left="calc(50% - {w.current / 2 + shoulder}px)"
+      style:left="calc(50% - {drawW / 2 + shoulder}px)"
       style:width="{shoulder}px"
       style:height="{shoulder}px"
       style:--s="{shoulder}px"
     ></i>
     <i
       class="shoulder r"
-      style:left="calc(50% + {w.current / 2}px)"
+      style:left="calc(50% + {drawW / 2}px)"
       style:width="{shoulder}px"
       style:height="{shoulder}px"
       style:--s="{shoulder}px"
@@ -151,10 +161,10 @@
     class:rim={store.settings.edgeGlow}
     class:tucked={store.view === 'compact' && store.compactKind === 'tucked'}
     class:dropzone={store.view === 'drop'}
-    style:width="{w.current}px"
+    style:width="{drawW}px"
     style:height="{Math.max(0, h.current)}px"
     style:border-radius={corners}
-    style:margin-left="{-w.current / 2}px"
+    style:margin-left="{-drawW / 2}px"
     onpointerdown={onDown}
     onpointermove={onMove}
     onpointerup={onUp}
