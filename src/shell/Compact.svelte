@@ -13,9 +13,15 @@
   import Marquee from '../ui/Marquee.svelte';
 
   const kind = $derived(store.compactKind);
+  const bmin = $derived(store.browserDodged);
+  const minimized = $derived(kind === 'tucked' || bmin);
   const p = $derived(store.primary);
   const s = $derived(store.settings);
   const next = $derived(store.faceNext);
+  const nextIdx = $derived(store.faceNextIdx);
+  const nextTotal = $derived(store.faceNextDay.length);
+  /** Snapshot for keyed `{#each}` so an outgoing event keeps its own title & index during `slotOut`. */
+  const nextSnap = $derived(next ? { item: next, idx: nextIdx, total: nextTotal } : null);
   // "Sat Dec 5" → weekday + the rest, so the two can be styled apart in the clock widget.
   const dateParts = $derived.by(() => {
     const t = fmtDateTiny(store.lang, store.now);
@@ -65,14 +71,14 @@
   );
 </script>
 
-{#key kind === 'idle' || kind === 'tucked' ? kind : `${kind}:${p?.id ?? ''}`}
-  <div class="cmp {kind}" style={evStyle} in:contentIn={{ delay: 40, duration: 220 }} out:contentOut>
-    {#if kind === 'tucked'}
-      <span class="tuck"></span>
+{#key minimized ? 'mini' : kind === 'idle' ? kind : `${kind}:${p?.id ?? ''}`}
+  <div class="cmp {minimized ? 'tucked' : kind}" style={evStyle} in:contentIn={{ delay: 40, duration: 220 }} out:contentOut>
+    {#if minimized}
+      <span class="tuck-bar" class:hot={bmin && store.pointerInside}></span>
     {:else if kind === 'idle'}
       <span class="side l">
         {#if s.faceLeft === 'clockDate'}
-          <b class="num">{fmtClock(store.now)}</b><span class="dim"> · {fmtDateTiny(store.lang, store.now)}</span>
+          <b class="num">{fmtClock(store.now)}</b><span class="dim">· {fmtDateTiny(store.lang, store.now)}</span>
         {:else if s.faceLeft === 'clock'}
           <b class="num">{fmtClock(store.now)}</b>
         {:else if s.faceLeft === 'speed'}
@@ -81,14 +87,21 @@
           <span class="num">{t('face.today', { v: fmtTotal(store.tick.todayRecv + store.tick.todaySent) })}</span>
         {/if}
       </span>
-      {#if s.faceRight === 'next' && next}
-        <span class="side r">
-          <i
-            class="dot"
-            style:background={next.kind === 'reminder' ? 'var(--yel)' : (next.color ?? 'var(--blue-rim)')}
-          ></i>
-          <span class="ellipsis nt">{next.title}</span>
-          <span class="num when">{fmtWhen(store.lang, next.at, store.now)}</span>
+      {#if s.faceRight === 'next' && nextSnap}
+        <span class="rslot">
+          {#each [nextSnap] as cur (cur.item.key)}
+            <span class="rpane" in:slotIn={{ delay: 90, duration: 320 }} out:slotOut={{ duration: 200 }}>
+              <i
+                class="dot"
+                style:background={cur.item.kind === 'reminder' ? 'var(--yel)' : (cur.item.color ?? 'var(--blue-rim)')}
+              ></i>
+              <span class="ellipsis nt">{cur.item.title}</span>
+              <span class="num when">{fmtWhen(store.lang, cur.item.at, store.now)}</span>
+              {#if cur.total > 1}
+                <span class="evidx num">{cur.idx + 1}/{cur.total}</span>
+              {/if}
+            </span>
+          {/each}
         </span>
       {:else if s.faceRight === 'speed'}
         <span class="side r"><span class="spd down num">↓ {down[0]} {down[1]}</span><span class="spd up num">↑ {up[0]} {up[1]}</span></span>
@@ -171,6 +184,9 @@
             {:else if slot === 'agenda' && next}
               <i class="dot" style:background={next.kind === 'reminder' ? 'var(--yel)' : (next.color ?? 'var(--blue-rim)')}></i>
               <span class="ttl ellipsis">{store.ambientText('agenda')}</span>
+              {#if nextTotal > 1}
+                <span class="evidx num">{nextIdx + 1}/{nextTotal}</span>
+              {/if}
             {:else if slot === 'speed'}
               <span class="ttl ellipsis"><span class="spd down num">↓ {down[0]} {down[1]}</span><span class="spd up num">↑ {up[0]} {up[1]}</span></span>
             {:else if slot === 'today'}
@@ -216,24 +232,54 @@
   }
   .cmp.tucked {
     padding: 0;
+    justify-content: center;
   }
-  .tuck {
-    position: absolute;
-    left: 18px;
-    right: 18px;
-    bottom: 1px;
-    height: 1.5px;
-    border-radius: 1px;
-    background: transparent;
+  .tuck-bar {
+    width: 34px;
+    height: 2.5px;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #2dd4bf, #38bdf8);
+    opacity: 0.82;
+    box-shadow: 0 0 8px rgba(45, 212, 191, 0.55);
+    transition:
+      width 0.16s var(--ease-out),
+      opacity 0.16s,
+      box-shadow 0.16s;
+  }
+  .tuck-bar.hot {
+    width: 46px;
+    opacity: 1;
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
   }
   .side {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
   }
+  .side.l {
+    flex: none;
+  }
   .side.r {
+    flex: 0 1 auto;
     justify-content: flex-end;
+    overflow: hidden;
+  }
+  .rslot {
+    position: relative;
+    flex: 1 1 auto;
+    align-self: stretch;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .rpane {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
   }
   .dim {
     color: var(--muted);
@@ -246,10 +292,23 @@
     border-radius: 50%;
   }
   .nt {
-    max-width: 120px;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 150px;
+    line-height: 1.4;
   }
   .when {
+    flex: none;
     color: var(--txt2);
+  }
+  .evidx {
+    flex: none;
+    height: 15px;
+    padding: 0 5px;
+    border-radius: 7.5px;
+    background: rgba(255, 255, 255, 0.09);
+    color: var(--txt2);
+    font: 600 10px/15px var(--font);
   }
   .spd {
     margin-right: 8px;

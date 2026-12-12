@@ -21,10 +21,10 @@ pub const LABEL: &str = "notch";
 /// How long the cursor rests on the resting notch before it takes the mouse
 /// (short: opening feels instant, a cursor passing by still clicks through).
 const DWELL_MS: u64 = 120;
-/// Over a maximized browser (tabs right under the notch) the notch waits
-/// longer and turns see-through meanwhile, so a tab can be read and clicked
-/// through it. Other apps keep the solid, quick notch.
-const DWELL_OVER_TABS_MS: u64 = 450;
+/// Minimized pill footprint (logical px) when dodging over a maximized browser's
+/// tab strip (matches `BROWSER_MIN` in `src/lib/sizes.ts`).
+const BROWSER_MIN_W: f64 = 78.0;
+const BROWSER_MIN_H: f64 = 9.0;
 
 /// Area (logical px, relative to the window) that should receive the mouse.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -96,6 +96,8 @@ pub struct NotchInfo {
     pub elevated: bool,
     /// Installed Vizels version (Settings → Pembaruan).
     pub version: String,
+    /// Previous version when this launch is the first startup after an update (`Some("")` if unknown).
+    pub updated_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +117,12 @@ struct FlagPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct BrowserPayload {
+    over: bool,
+    min: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct CommandPayload {
     cmd: String,
 }
@@ -130,6 +138,18 @@ pub fn window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(LABEL)
 }
 
+#[cfg(windows)]
+fn notch_hwnd(app: &AppHandle) -> Option<isize> {
+    window(app)
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+}
+
+#[cfg(not(windows))]
+fn notch_hwnd(_app: &AppHandle) -> Option<isize> {
+    None
+}
+
 pub fn info(app: &AppHandle) -> NotchInfo {
     let st = app.state::<AppState>();
     let fallback = NotchInfo {
@@ -142,6 +162,7 @@ pub fn info(app: &AppHandle) -> NotchInfo {
         shortcut_errors: Vec::new(),
         elevated: win::is_elevated(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        updated_from: st.updated_from.clone(),
     };
     let info = match st.notch.lock() {
         Ok(n) => NotchInfo {
@@ -178,12 +199,19 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
 
     let handle = app.clone();
     win.on_window_event(move |event| match event {
-        WindowEvent::Moved(p) => on_moved(&handle, p.x, p.y),
+        WindowEvent::Moved(p) => {
+            // Windows sends (-32000, -32000) if a window is ever minimized; ignore it.
+            if p.x > -10_000 && p.y > -10_000 {
+                on_moved(&handle, p.x, p.y);
+            }
+        }
         WindowEvent::Resized(s) => {
-            let st = handle.state::<AppState>();
-            if let Ok(mut n) = st.notch.lock() {
-                n.size = (s.width, s.height);
-            };
+            if s.width > 0 && s.height > 0 {
+                let st = handle.state::<AppState>();
+                if let Ok(mut n) = st.notch.lock() {
+                    n.size = (s.width, s.height);
+                };
+            }
         }
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
             let st = handle.state::<AppState>();
@@ -222,12 +250,22 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
 
 /// Browsers whose tab strip sits under a top notch when maximized.
 fn is_browser(process: &str) -> bool {
-    const NAMES: [&str; 13] = [
-        "chrome", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi", "arc", "zen", "floorp",
-        "librewolf", "waterfox", "thorium",
+    const NAMES: [&str; 14] = [
+        "chrome", "chromium", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi", "arc",
+        "zen", "floorp", "librewolf", "waterfox", "thorium",
     ];
     let p = process.to_ascii_lowercase();
     NAMES.contains(&p.as_str())
+}
+
+/// Clickable top-center pill rect (logical px) while minimized over a browser.
+fn browser_min_rect(win_w_logical: f64) -> HitRect {
+    HitRect {
+        x: (win_w_logical - BROWSER_MIN_W) / 2.0 - 4.0,
+        y: 0.0,
+        w: BROWSER_MIN_W + 8.0,
+        h: BROWSER_MIN_H + 5.0,
+    }
 }
 
 // ------------------------------------------------------------ drag diagnostics
@@ -467,7 +505,9 @@ pub fn set_hit_rects(app: &AppHandle, rects: Vec<HitRect>, passive: bool) {
 /// Polls the cursor and toggles `set_ignore_cursor_events`, so only the notch
 /// itself catches the mouse — the rest of the transparent window (and, until
 /// the cursor rests on it, the resting notch) is click-through. Also accepts
-/// file drags over the notch and tucks it over maximized windows.
+/// file drags over the notch, minimizes over browser tab strips (click-to-open),
+/// tucks/hides over fullscreen windows, and keeps the notch topmost after
+/// fullscreen / Windows Photos transitions.
 pub fn spawn_pointer_poller(app: AppHandle) {
     let _ = std::thread::Builder::new()
         .name("vizels-pointer".into())
@@ -480,9 +520,14 @@ pub fn spawn_pointer_poller(app: AppHandle) {
             let mut lb_started_outside = false;
             let mut was_dragging_in = false;
             let mut over_tabs = false;
+            let mut browser_min = false;
+            let mut dodge_zone: Vec<HitRect> = Vec::new();
             // (pid, is a browser) of the last foreground window.
             let mut fg_app: (u32, bool) = (0, false);
-            let mut last_xray = false;
+            let mut last_fg_hwnd: isize = 0;
+            let mut heal_again_at: Option<Instant> = None;
+            let mut last_browser_over = false;
+            let mut last_browser_min = false;
             let mut last_tuck_check = Instant::now() - Duration::from_secs(5);
             loop {
                 let (rects, passive, visible, pos, size, scale, tucked, anchor) = {
@@ -505,14 +550,15 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                         }
                     }
                 };
-                let (tuck_pref, shape_notch) = {
+                let (fs_mode, shape_notch) = {
                     let st = app.state::<AppState>();
                     let r = st.settings.read();
                     match r {
-                        Ok(s) => (s.tuck, s.shape() == "notch"),
-                        Err(_) => (true, true),
+                        Ok(s) => (s.fullscreen_mode.clone(), s.shape() == "notch"),
+                        Err(_) => ("indicator".to_string(), true),
                     }
                 };
+                let tuck_pref = fs_mode != "keep";
 
                 let cursor = win::cursor_pos().or_else(|| {
                     app.cursor_position()
@@ -520,7 +566,9 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                         .map(|p| (p.x.round() as i32, p.y.round() as i32))
                 });
                 let lb = win::lbutton_down();
-                let (inside, in_drag_zone, near) = match cursor {
+                let win_w_logical = f64::from(size.0.max(1)) / scale.max(0.5);
+                let pill_rect = browser_min_rect(win_w_logical);
+                let (lx, ly, inside, in_drag_zone, near) = match cursor {
                     Some((cx, cy)) => {
                         let lx = f64::from(cx - pos.0) / scale;
                         let ly = f64::from(cy - pos.1) / scale;
@@ -530,24 +578,10 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                             && cx <= pos.0 + size.0 as i32 + 80
                             && cy >= pos.1 - 80
                             && cy <= pos.1 + size.1 as i32 + 80;
-                        (inside, in_zone, near)
+                        (lx, ly, inside, in_zone, near)
                     }
-                    None => (false, false, false),
+                    None => (0.0, 0.0, false, false, false),
                 };
-
-                // Dwell: the resting notch only reacts once the cursor stops on it.
-                let tolerance = (6.0 * scale) as i32;
-                match (inside, cursor) {
-                    (true, Some((cx, cy))) => match dwell {
-                        Some((_, ax, ay))
-                            if (cx - ax).abs() <= tolerance && (cy - ay).abs() <= tolerance => {}
-                        _ => dwell = Some((Instant::now(), cx, cy)),
-                    },
-                    _ => dwell = None,
-                }
-                let dwell_ms = if over_tabs { DWELL_OVER_TABS_MS } else { DWELL_MS };
-                let dwelled = dwell.map_or(false, |(t, _, _)| t.elapsed() >= Duration::from_millis(dwell_ms));
-                let hovering = inside && (!passive || dwelled);
 
                 // A press that started elsewhere and moved onto the notch is a drag
                 // (files from Explorer): let it land on the window.
@@ -567,6 +601,54 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                     );
                 }
 
+                // Over a maximized browser: moving the cursor onto the resting notch
+                // minimizes it into a tiny top-center pill so tabs underneath stay
+                // clear and clickable; clicking that pill opens Vizels.
+                // Restrict to the compact notch height (<= 38 px) so toasts don't dodge.
+                let is_compact_rect = !rects.is_empty() && rects.iter().all(|r| r.h <= 38.0);
+                let can_browser_min = visible
+                    && passive
+                    && over_tabs
+                    && anchor != "bottom"
+                    && !tucked
+                    && !dragging_in
+                    && (browser_min || is_compact_rect);
+                if !can_browser_min {
+                    browser_min = false;
+                    dodge_zone.clear();
+                } else if !browser_min {
+                    if inside && !lb {
+                        dodge_zone = rects.clone();
+                        browser_min = true;
+                    }
+                } else {
+                    let in_dodge = cursor.is_some()
+                        && (dodge_zone.iter().any(|r| r.contains(lx, ly, 4.0))
+                            || pill_rect.contains(lx, ly, 0.0));
+                    if !in_dodge {
+                        browser_min = false;
+                        dodge_zone.clear();
+                    }
+                }
+
+                let hovering = if browser_min {
+                    dwell = None;
+                    cursor.is_some() && pill_rect.contains(lx, ly, 0.0)
+                } else {
+                    // Dwell: the resting notch only reacts once the cursor stops on it.
+                    let tolerance = (6.0 * scale) as i32;
+                    match (inside, cursor) {
+                        (true, Some((cx, cy))) => match dwell {
+                            Some((_, ax, ay))
+                                if (cx - ax).abs() <= tolerance && (cy - ay).abs() <= tolerance => {}
+                            _ => dwell = Some((Instant::now(), cx, cy)),
+                        },
+                        _ => dwell = None,
+                    }
+                    let dwelled = dwell.map_or(false, |(t, _, _)| t.elapsed() >= Duration::from_millis(DWELL_MS));
+                    inside && (!passive || dwelled)
+                };
+
                 let interactive = visible && (hovering || dragging_in);
                 let ignore = !interactive;
                 if last_ignore != Some(ignore) {
@@ -581,11 +663,16 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                     }
                 }
 
-                // See-through while the cursor is on the resting notch over a tab strip.
-                let xray = visible && passive && over_tabs && inside && !hovering && !lb;
-                if xray != last_xray {
-                    last_xray = xray;
-                    let _ = app.emit("notch:xray", FlagPayload { on: xray });
+                if over_tabs != last_browser_over || browser_min != last_browser_min {
+                    last_browser_over = over_tabs;
+                    last_browser_min = browser_min;
+                    let _ = app.emit(
+                        "notch:browser",
+                        BrowserPayload {
+                            over: over_tabs,
+                            min: browser_min,
+                        },
+                    );
                 }
 
                 let report = visible && hovering;
@@ -594,8 +681,8 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                     let _ = app.emit("notch:pointer", PointerPayload { inside: report });
                 }
 
-                // Tuck over a fullscreen window on the notch's monitor (videos, games, F11).
-                if last_tuck_check.elapsed() >= Duration::from_millis(400) {
+                // Check foreground app (browser / fullscreen) and heal Z-order / visibility.
+                if last_tuck_check.elapsed() >= Duration::from_millis(200) {
                     last_tuck_check = Instant::now();
                     let cx = pos.0 + size.0 as i32 / 2;
                     let cy = if anchor == "bottom" {
@@ -604,17 +691,59 @@ pub fn spawn_pointer_poller(app: AppHandle) {
                         pos.1 + 4
                     };
                     let ours = win::monitor_at(cx, cy);
-                    let fg = win::foreground().filter(|f| ours.map_or(true, |m| m == f.monitor));
-                    over_tabs = anchor != "bottom"
-                        && fg.map_or(false, |f| {
-                            if f.pid != fg_app.0 {
-                                fg_app = (f.pid, win::process_name(f.pid).map_or(false, |n| is_browser(&n)));
-                            }
-                            f.maximized && fg_app.1
-                        });
-                    let want = visible && tuck_pref && shape_notch && fg.map_or(false, |f| f.covers);
+                    let self_fg = win::foreground_is_self();
+                    let fg = if self_fg {
+                        None
+                    } else {
+                        win::foreground().filter(|f| ours.map_or(true, |m| m == f.monitor))
+                    };
+                    let fg_hwnd = fg.map_or(0, |f| f.hwnd);
+                    let fg_changed = !self_fg && fg_hwnd != last_fg_hwnd;
+                    if !self_fg {
+                        last_fg_hwnd = fg_hwnd;
+                        over_tabs = anchor != "bottom"
+                            && fg.map_or(false, |f| {
+                                if f.pid != fg_app.0 {
+                                    fg_app = (
+                                        f.pid,
+                                        win::process_name(f.pid).map_or(false, |n| is_browser(&n)),
+                                    );
+                                }
+                                f.maximized && fg_app.1
+                            });
+                    }
+                    let fs_active = fg.map_or(false, |f| f.covers);
+                    let want = visible && tuck_pref && shape_notch && fs_active;
                     if want != tucked {
                         set_tucked(&app, want);
+                    }
+
+                    // Keep the notch alive & topmost when the user hasn't hidden it
+                    // (guards against Windows Photos / fullscreen Esc closing demoting
+                    // or hiding the borderless topmost window).
+                    let want_on_top = visible && (!fs_active || fs_mode != "hide");
+                    if fg_changed && want_on_top {
+                        // Also re-check once after WinUI/DWM close animations settle (~350 ms).
+                        heal_again_at = Some(Instant::now() + Duration::from_millis(350));
+                    }
+                    let due_followup = heal_again_at.map_or(false, |t| Instant::now() >= t);
+                    if due_followup {
+                        heal_again_at = None;
+                    }
+                    if want_on_top {
+                        if let Some(hwnd) = notch_hwnd(&app) {
+                            let lost_state = !win::is_window_visible_hwnd(hwnd)
+                                || win::is_window_iconic_hwnd(hwnd)
+                                || !win::is_topmost_hwnd(hwnd)
+                                || (fg_hwnd != 0 && win::is_covered_by_hwnd(hwnd, fg_hwnd));
+                            if lost_state || fg_changed || due_followup {
+                                if win::ensure_topmost(hwnd, true) {
+                                    reposition(&app);
+                                }
+                            }
+                        }
+                    } else {
+                        heal_again_at = None;
                     }
                 }
 
@@ -644,6 +773,11 @@ fn set_visible(app: &AppHandle, visible: bool) {
 pub fn show(app: &AppHandle) {
     if let Some(w) = window(app) {
         let _ = w.show();
+        if let Some(hwnd) = notch_hwnd(app) {
+            if win::ensure_topmost(hwnd, true) {
+                reposition(app);
+            }
+        }
         set_visible(app, true);
     }
 }
@@ -662,7 +796,10 @@ pub fn toggle(app: &AppHandle) {
         .lock()
         .map(|n| n.visible)
         .unwrap_or(true);
-    if visible {
+    let lost_os_window = notch_hwnd(app).map_or(false, |h| {
+        !win::is_window_visible_hwnd(h) || win::is_window_iconic_hwnd(h) || !win::is_topmost_hwnd(h)
+    });
+    if visible && !lost_os_window {
         hide(app);
     } else {
         show(app);

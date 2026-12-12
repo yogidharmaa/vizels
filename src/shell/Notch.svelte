@@ -30,12 +30,15 @@
   const isLyricCompact = $derived(
     store.view === 'compact' && store.compactKind === 'media' && store.compactLyric() !== null,
   );
+  const isRotatingAgenda = $derived(
+    store.view === 'compact' && store.compactKind === 'idle' && store.faceNextDay.length > 1,
+  );
 
   $effect(() => {
     const s = store.size;
-    const smoothW = calm || isLyricCompact;
+    const smoothW = calm || isLyricCompact || isRotatingAgenda;
     untrack(() => {
-      // Gliding between lyric lines feels calmer with slightly higher damping (and avoids clipping the window).
+      // Gliding between lyric lines / rotating agendas feels calmer with slightly higher damping.
       w.stiffness = calm ? SPRING_CALM.stiffness : smoothW ? 0.14 : SPRING_W.stiffness;
       w.damping = calm ? SPRING_CALM.damping : smoothW ? 0.8 : SPRING_W.damping;
       w.target = s.w;
@@ -67,7 +70,7 @@
   $effect(() => {
     const el = notchEl;
     setHitSource(
-      () => [el],
+      () => (store.fsHidden ? [] : [el]),
       () => store.passive,
     );
   });
@@ -77,7 +80,10 @@
     void store.anchor;
     void store.shape;
     void store.passive;
+    void store.fsHidden;
+    void store.browserDodged;
     void w.current;
+    void h.current;
     requestHitUpdate();
   });
 
@@ -135,7 +141,7 @@
   }
 </script>
 
-<div class="stage" class:bottom class:pill class:xray={store.xray && store.view === 'compact'} style:--pad="{pill ? PILL_GAP : 0}px">
+<div class="stage" class:bottom class:pill class:fshide={store.fsHidden} style:--pad="{pill ? PILL_GAP : 0}px">
   {#if !pill && !bottom && shoulder > 1}
     <!-- Overlap 2 px inward behind .notch so fractional spring widths / Windows DPI scaling
          can never open a 1 px hairline seam between the notch and its concave shoulders. -->
@@ -170,6 +176,7 @@
     class:pill
     class:rim={store.settings.edgeGlow}
     class:tucked={store.view === 'compact' && store.compactKind === 'tucked'}
+    class:bmin={store.browserDodged}
     class:dropzone={store.view === 'drop'}
     style:width="{drawW}px"
     style:height="{Math.max(0, h.current)}px"
@@ -225,6 +232,10 @@
     position: fixed;
     inset: 0;
     pointer-events: none;
+    transition: opacity 0.14s;
+  }
+  .stage.fshide {
+    opacity: 0;
   }
   .notch {
     position: absolute;
@@ -254,12 +265,6 @@
     display: block;
     pointer-events: none;
     shape-rendering: geometricPrecision;
-  }
-  .stage.xray .shoulder.l {
-    clip-path: inset(0 2px 0 0);
-  }
-  .stage.xray .shoulder.r {
-    clip-path: inset(0 0 0 2px);
   }
   .notch.pulse {
     animation: rim-yel 1.2s ease-in-out infinite;
@@ -303,25 +308,29 @@
       0 10px 28px rgba(0, 0, 0, 0.42),
       0 4px 22px rgba(45, 212, 191, 0.22);
   }
-  /* Over browser tabs, a cursor resting on the closed notch sees through it
-     (the tab underneath stays readable and clickable) until it opens. */
-  .stage.xray .notch {
-    background: rgba(0, 0, 0, 0.12);
-    box-shadow: none;
+  /* Minimized indicator pill (fullscreen 'indicator' or dodging over browser tabs):
+     keep a subtle teal→blue bottom edge visible even at 8–9 px height. */
+  .notch.tucked.rim:not(.pill)::after,
+  .notch.bmin.rim:not(.pill)::after {
+    mask:
+      linear-gradient(to bottom, transparent 0, transparent 2px, #000 7px),
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: intersect, exclude;
   }
-  .stage.xray .notch .content,
-  .stage.xray .shoulder {
-    opacity: 0.12;
+  .notch.tucked,
+  .notch.bmin {
+    box-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.55),
+      0 1px 10px rgba(45, 212, 191, 0.26);
+  }
+  .notch.bmin {
+    cursor: pointer;
   }
   .notch,
   .notch .content,
   .shoulder {
     transition: opacity 0.14s, background-color 0.14s;
-  }
-  /* Tucked into a thin line: nothing inside, no half-squeezed leftovers. */
-  .notch.tucked .content {
-    opacity: 0;
-    transition: opacity 0.12s;
   }
   .notch.dropzone {
     box-shadow:

@@ -15,6 +15,7 @@ export type FaceLeft = 'clockDate' | 'clock' | 'speed' | 'today';
 export type FaceRight = 'next' | 'speed' | 'today' | 'none';
 export type LyricsSource = 'both' | 'lrclib' | 'local';
 export type HomeBgScope = 'header' | 'full';
+export type FullscreenMode = 'indicator' | 'hide' | 'keep';
 export type ViewName =
   | 'splash'
   | 'welcome'
@@ -40,6 +41,7 @@ export interface Settings {
   slim: boolean;
   hoverExpand: boolean;
   tuck: boolean;
+  fullscreenMode: FullscreenMode;
   edgeGlow: boolean;
   updateAuto: boolean;
   weatherEnabled: boolean;
@@ -335,6 +337,7 @@ export interface NotchInfo {
   firstRun: boolean;
   shortcutErrors: string[];
   version: string;
+  updatedFrom: string | null;
 }
 
 export interface HitRect {

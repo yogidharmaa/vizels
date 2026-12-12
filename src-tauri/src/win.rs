@@ -118,6 +118,17 @@ mod ffi {
         pub fn EnumWindows(cb: EnumWindowsProc, lparam: isize) -> i32;
         pub fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        pub fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
+        pub fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        pub fn GetWindow(hwnd: *mut c_void, cmd: u32) -> *mut c_void;
         pub fn OpenClipboard(owner: *mut c_void) -> i32;
         pub fn EmptyClipboard() -> i32;
         pub fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
@@ -326,6 +337,8 @@ pub type ScreenRect = (i32, i32, i32, i32);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Foreground {
+    /// Win32 handle of the active window (for Z-order checks).
+    pub hwnd: isize,
     /// Covering its whole monitor, taskbar included (fullscreen video, games, F11).
     /// A merely maximized window does not count: the notch stays useful there.
     pub covers: bool,
@@ -337,13 +350,38 @@ pub struct Foreground {
     pub monitor: ScreenRect,
 }
 
-/// State of the active window, ignoring the desktop, the taskbar and Vizels itself.
+/// `true` when the active foreground window belongs to Vizels itself.
+#[cfg(windows)]
+pub fn foreground_is_self() -> bool {
+    unsafe {
+        let hwnd = ffi::GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        ffi::GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == ffi::GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_is_self() -> bool {
+    false
+}
+
+/// State of the active window, ignoring the desktop, the taskbar, cloaked UWP
+/// windows (e.g. Windows Photos right after closing with Esc) and Vizels itself.
 #[cfg(windows)]
 pub fn foreground() -> Option<Foreground> {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     unsafe {
         let hwnd = ffi::GetForegroundWindow();
-        if hwnd.is_null() || ffi::IsWindowVisible(hwnd) == 0 || ffi::IsIconic(hwnd) != 0 {
+        if hwnd.is_null()
+            || ffi::IsWindowVisible(hwnd) == 0
+            || ffi::IsIconic(hwnd) != 0
+            || is_window_cloaked(hwnd as isize)
+        {
             return None;
         }
         let mut pid = 0u32;
@@ -356,7 +394,19 @@ pub fn foreground() -> Option<Foreground> {
         let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
         if matches!(
             class.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "XamlExplorerHostIslandWindow"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "ForegroundStaging"
+                | "MultitaskingViewFrame"
+                | "TaskListThumbnailWnd"
+                | "DesktopWindowXamlSource"
         ) {
             return None;
         }
@@ -369,8 +419,19 @@ pub fn foreground() -> Option<Foreground> {
             return None;
         }
         let m = info.monitor;
+        // Prefer DWM extended frame bounds so invisible 7 px resize shadows on
+        // Windows 10/11 (especially with an auto-hidden taskbar) don't falsely
+        // make normal windows look fullscreen.
         let mut r = ffi::Rect::default();
-        ffi::GetWindowRect(hwnd, &mut r);
+        let dwm_ok = ffi::DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut ffi::Rect).cast(),
+            std::mem::size_of::<ffi::Rect>() as u32,
+        );
+        if dwm_ok != 0 || r.right <= r.left || r.bottom <= r.top {
+            ffi::GetWindowRect(hwnd, &mut r);
+        }
         // A maximized window can also reach every edge (auto-hidden taskbar, or a
         // monitor without a taskbar): that is not fullscreen, keep the notch.
         let maximized = ffi::IsZoomed(hwnd) != 0;
@@ -380,6 +441,7 @@ pub fn foreground() -> Option<Foreground> {
             && r.right >= m.right
             && r.bottom >= m.bottom;
         Some(Foreground {
+            hwnd: hwnd as isize,
             covers: fullscreen,
             maximized,
             pid,
@@ -1059,6 +1121,110 @@ pub fn is_window_visible_hwnd(hwnd: isize) -> bool {
         return true;
     }
     unsafe { ffi::IsWindowVisible(hwnd as *mut std::ffi::c_void) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_visible_hwnd(_hwnd: isize) -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub fn is_window_iconic_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { ffi::IsIconic(hwnd as *mut std::ffi::c_void) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_iconic_hwnd(_hwnd: isize) -> bool {
+    false
+}
+
+/// `true` when the window currently has `WS_EX_TOPMOST`.
+#[cfg(windows)]
+pub fn is_topmost_hwnd(hwnd: isize) -> bool {
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    if hwnd == 0 {
+        return true;
+    }
+    let ex = unsafe { ffi::GetWindowLongW(hwnd as *mut std::ffi::c_void, GWL_EXSTYLE) } as u32;
+    (ex & WS_EX_TOPMOST) != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_topmost_hwnd(_hwnd: isize) -> bool {
+    true
+}
+
+/// `true` when `other_hwnd` currently sits above `our_hwnd` in the Windows Z-order.
+#[cfg(windows)]
+pub fn is_covered_by_hwnd(our_hwnd: isize, other_hwnd: isize) -> bool {
+    const GW_HWNDPREV: u32 = 3;
+    if our_hwnd == 0 || other_hwnd == 0 || our_hwnd == other_hwnd {
+        return false;
+    }
+    let target = other_hwnd as *mut std::ffi::c_void;
+    let mut cur = our_hwnd as *mut std::ffi::c_void;
+    for _ in 0..64 {
+        cur = unsafe { ffi::GetWindow(cur, GW_HWNDPREV) };
+        if cur.is_null() {
+            break;
+        }
+        if cur == target {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_covered_by_hwnd(_our_hwnd: isize, _other_hwnd: isize) -> bool {
+    false
+}
+
+/// Restores visibility / non-minimized state (without stealing focus) and re-asserts
+/// `HWND_TOPMOST`. Returns `true` if the window had drifted off-screen and should be repositioned.
+#[cfg(windows)]
+pub fn ensure_topmost(hwnd: isize, restore_visible: bool) -> bool {
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOSENDCHANGING: u32 = 0x0400;
+    if hwnd == 0 {
+        return false;
+    }
+    let h = hwnd as *mut std::ffi::c_void;
+    let mut needs_reposition = false;
+    unsafe {
+        let iconic = ffi::IsIconic(h) != 0;
+        let visible = ffi::IsWindowVisible(h) != 0;
+        if iconic || (restore_visible && !visible) {
+            ffi::ShowWindow(h, SW_SHOWNOACTIVATE);
+            needs_reposition = true;
+        }
+        ffi::SetWindowPos(
+            h,
+            (-1isize) as *mut std::ffi::c_void, // HWND_TOPMOST
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        );
+        let mut r = ffi::Rect::default();
+        if ffi::GetWindowRect(h, &mut r) != 0 && (r.left <= -10_000 || r.top <= -10_000) {
+            needs_reposition = true;
+        }
+    }
+    needs_reposition
+}
+
+#[cfg(not(windows))]
+pub fn ensure_topmost(_hwnd: isize, _restore_visible: bool) -> bool {
+    false
 }
 
 /// Sends a `Win+N` chord (Windows 11 Notification Center toggle) via `SendInput`.

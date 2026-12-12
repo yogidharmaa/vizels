@@ -9,7 +9,7 @@ import { translate, fmtDue, fmtCountdown, fmtRingIn, googleErrorText, icalErrorT
 import { speedParts, fmtTotal, fmtAxis, fmtTimer, fmtClockSec, fmtSpan } from '../src/lib/format';
 import { WheelPager, type WheelInput } from '../src/lib/wheel';
 import { locateAuto, roundCoord, weatherIcon, weatherLabel } from '../src/lib/weather';
-import { addDays, addMonths, dayKey, eventEnd, indexByDay, inSyncWindow, mergeEvents, monthGrid, nextEvent, rangeOf, sameMonth, weekDays, weekStart } from '../src/lib/agenda';
+import { AGENDA_ROTATE_MS, addDays, addMonths, dayKey, dayUpcoming, eventEnd, indexByDay, inSyncWindow, mergeEvents, monthGrid, nextEvent, rangeOf, rotateIndex, sameMonth, weekDays, weekStart } from '../src/lib/agenda';
 import { EVENT_COLORS, EVENT_COLORS_ROW1, colorName, evVars, inkOn, luminance, normHex } from '../src/lib/evcolor';
 import { MAX_LEAD_MIN, MAX_REMINDERS, addLead, invalidLeads, maxLeadFor, normalizeLeads, removeLead, shortLead, splitLead, toMinutes } from '../src/lib/remind';
 import { autoContrast, clampPan, clampZoom, dragToPan, fmtBgSize, visibleCropRect } from '../src/lib/homebg';
@@ -427,6 +427,30 @@ function agendaTests() {
   check('nextEvent: point event drops after its minute', nextEvent([point], point.start + 60_000) === null);
   check('fmtSpan: range vs single time', fmtSpan(at(12, 8, 9, 0), at(12, 8, 10, 30)) === '09:00–10:30' && fmtSpan(point.start, point.end) === '23:59');
   check('icalErrorText: known and HTTP codes', icalErrorText('id', 'http_404').includes('404') && icalErrorText('en', 'invalid_ics').includes('iCal') && icalErrorText('id', 'weird').includes('weird'));
+
+  // Resting notch per-day agenda rotation
+  const dec10 = at(12, 10, 14, 36);
+  const items = [
+    { key: 'past', at: at(12, 10, 14, 0) },
+    { key: 'a', at: at(12, 11, 9, 30) },
+    { key: 'b', at: at(12, 11, 13, 0) },
+    { key: 'c', at: at(12, 11, 23, 59) }, // same day as `a` even though >24 h from `dec10`
+    { key: 'later', at: at(12, 12, 9, 0) },
+  ];
+  const day = dayUpcoming(items, dec10);
+  check('dayUpcoming: collects all upcoming events on the same day as the soonest within 24h', day.map((x) => x.key).join() === 'a,b,c', day.map((x) => x.key).join());
+  check('dayUpcoming: empty when soonest item is >= 24h away', dayUpcoming([{ key: 'far', at: at(12, 11, 15, 0) }], dec10).length === 0);
+  check('dayUpcoming: includes item within 1 min grace', dayUpcoming([{ key: 'now', at: dec10 - 30_000 }], dec10).length === 1);
+  check(
+    'rotateIndex: cycles cleanly and handles negative elapsed',
+    rotateIndex(3, AGENDA_ROTATE_MS, 0) === 0 &&
+      rotateIndex(3, AGENDA_ROTATE_MS, AGENDA_ROTATE_MS - 1) === 0 &&
+      rotateIndex(3, AGENDA_ROTATE_MS, AGENDA_ROTATE_MS) === 1 &&
+      rotateIndex(3, AGENDA_ROTATE_MS, AGENDA_ROTATE_MS * 2) === 2 &&
+      rotateIndex(3, AGENDA_ROTATE_MS, AGENDA_ROTATE_MS * 3) === 0 &&
+      rotateIndex(3, AGENDA_ROTATE_MS, -1) === 2 &&
+      rotateIndex(1, AGENDA_ROTATE_MS, 99_999) === 0,
+  );
 }
 agendaTests();
 

@@ -12,6 +12,7 @@
     CalendarInfo,
     FaceLeft,
     FaceRight,
+    FullscreenMode,
     Lang,
     LyricsSource,
     AmbientId,
@@ -86,6 +87,18 @@
     { value: 'today', label: t('face.todayData') },
     { value: 'none', label: t('face.none') },
   ]);
+  const fsOpts = $derived<{ value: FullscreenMode; label: string }[]>([
+    { value: 'indicator', label: t('set.fsIndicator') },
+    { value: 'hide', label: t('set.fsHide') },
+    { value: 'keep', label: t('set.fsKeep') },
+  ]);
+  const fsDesc = $derived(
+    store.sform.fullscreenMode === 'hide'
+      ? t('set.fsDescHide')
+      : store.sform.fullscreenMode === 'keep'
+        ? t('set.fsDescKeep')
+        : t('set.fsDescIndicator'),
+  );
 
   const tab = $derived(store.settingsTab);
   const updText = $derived.by(() => {
@@ -539,7 +552,18 @@
         {@render sw('hoverExpand', t('set.hover'), t('set.hoverDesc'))}
         {@render sw('edgeGlow', t('set.edgeGlow'), t('set.edgeGlowDesc'))}
         {@render sw('slim', t('set.slim'), t('set.slimDesc'))}
-        {@render sw('tuck', t('set.tuck'), t('set.tuckDesc'))}
+        <div class="row">
+          <span class="lbl2">
+            <span class="t-body lbl">{t('set.fsMode')}</span>
+            <span class="desc">{fsDesc}</span>
+          </span>
+          <Segmented
+            options={fsOpts}
+            bind:value={store.sform.fullscreenMode}
+            width={64}
+            onchange={(v) => (store.sform.tuck = v !== 'keep')}
+          />
+        </div>
         {@render sw('reduceMotion', t('set.reduceMotion'), t('set.reduceMotionDesc'))}
       </section>
 

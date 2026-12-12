@@ -93,16 +93,17 @@ jobs:
 
             ## What's new in __VERSION__
 
-            **Home Theme (Photo & Animated GIF)**
-            - Customize Home with a PNG, JPG, WebP, or animated GIF (up to 10 MB) in Settings → Look.
-            - Choose between **Top banner** (smooth fade into black above Up Next) or **Full page** (frosted glass cards).
-            - Interactive drag-crop & zoom preview with automatic contrast adjustment before applying (GIF animation stays intact).
+            **Resting Notch & Agenda**
+            - Fixed text overlap between the clock/date and upcoming agenda in the resting notch.
+            - Multiple events on the same day now rotate smoothly per event with a subtle counter (`1/3`, `2/3`, …).
 
-            **Notch**
-            - Fixed the 1 px vertical hairline seam between the notch and its curved shoulders.
+            **Browser & Fullscreen Behaviour**
+            - Over maximized browsers (Chrome, Edge, Firefox, Brave, etc.), hovering Vizels now minimizes it into a compact top-center pill so browser tabs stay completely clear — click the pill to open the panel.
+            - Added **During fullscreen** choices in Settings → Look: **Indicator** (subtle visible bar at the top edge), **Hide** (completely invisible), or **Keep** (stay normal).
 
-            **Weather**
-            - Fixed the place name showing "Your area" in the installed app (it only worked when running from source). The name is now looked up reliably; temperature and conditions are unchanged.
+            **Reliability & Updates**
+            - Fixed Vizels disappearing after closing Windows Photos with `Esc` (improved DWM frame bounds, cloaked window filtering, and automatic topmost recovery).
+            - Added a post-update confirmation toast showing the new version right after startup before returning to the resting notch.
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true

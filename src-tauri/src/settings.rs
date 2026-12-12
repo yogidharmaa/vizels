@@ -17,6 +17,7 @@ const FACE_LEFT: [&str; 4] = ["clockDate", "clock", "speed", "today"];
 const FACE_RIGHT: [&str; 4] = ["next", "speed", "today", "none"];
 const LYRICS_SOURCES: [&str; 3] = ["both", "lrclib", "local"];
 const HOME_BG_SCOPES: [&str; 2] = ["header", "full"];
+const FULLSCREEN_MODES: [&str; 3] = ["indicator", "hide", "keep"];
 /// What the resting notch can rotate through while a song plays without a lyric line.
 pub const AMBIENT: [&str; 6] = ["song", "clock", "agenda", "weather", "speed", "today"];
 const AMBIENT_DEFAULT: [&str; 4] = ["song", "clock", "agenda", "weather"];
@@ -42,8 +43,11 @@ pub struct Settings {
     pub slim: bool,
     /// Open when the cursor rests on the resting notch (it is click-through until then).
     pub hover_expand: bool,
-    /// Shrink to a thin line while a fullscreen window (video, game, F11) is active.
+    /// Shrink to a thin line while a fullscreen window (video, game, F11) is active (kept for legacy saves).
     pub tuck: bool,
+    /// Behaviour over fullscreen windows: `indicator` (small visible bar), `hide` (completely hidden), `keep` (stay normal).
+    #[serde(default)]
+    pub fullscreen_mode: String,
     /// Thin coloured rim so the notch stays visible over dark apps.
     pub edge_glow: bool,
     /// Weather on Home.
@@ -146,6 +150,7 @@ impl Default for Settings {
             slim: false,
             hover_expand: true,
             tuck: true,
+            fullscreen_mode: "indicator".into(),
             edge_glow: true,
             update_auto: true,
             weather_enabled: true,
@@ -222,6 +227,11 @@ impl Settings {
         }
         // The notch always lives top-center; placement is not a user option (old saves are reset).
         self.position = "top".into();
+        if self.fullscreen_mode.is_empty() {
+            self.fullscreen_mode = if self.tuck { "indicator" } else { "keep" }.into();
+        }
+        one_of(&mut self.fullscreen_mode, &FULLSCREEN_MODES, "indicator");
+        self.tuck = self.fullscreen_mode != "keep";
         one_of(&mut self.face_left, &FACE_LEFT, "clockDate");
         one_of(&mut self.face_right, &FACE_RIGHT, "next");
         one_of(&mut self.lyrics_source, &LYRICS_SOURCES, "both");
@@ -343,5 +353,28 @@ impl Settings {
             "free" => None,
             _ => Some("top"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn fullscreen_mode_migrates_from_legacy_tuck() {
+        let off: Settings = serde_json::from_str(r#"{"tuck":false}"#).unwrap();
+        let off = off.sanitize();
+        assert_eq!(off.fullscreen_mode, "keep");
+        assert!(!off.tuck);
+
+        let on: Settings = serde_json::from_str(r#"{"tuck":true}"#).unwrap();
+        let on = on.sanitize();
+        assert_eq!(on.fullscreen_mode, "indicator");
+        assert!(on.tuck);
+
+        let hide: Settings = serde_json::from_str(r#"{"fullscreenMode":"hide","tuck":false}"#).unwrap();
+        let hide = hide.sanitize();
+        assert_eq!(hide.fullscreen_mode, "hide");
+        assert!(hide.tuck);
     }
 }

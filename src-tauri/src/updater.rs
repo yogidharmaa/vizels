@@ -114,6 +114,11 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
                 }
             },
             move || {
+                // Record the version we are leaving so the first boot of the new version
+                // can show a "Successfully updated" toast even if it shares a dev DB.
+                if let Ok(conn) = finished.state::<AppState>().db.lock() {
+                    let _ = crate::db::kv_set(&conn, "pending_update_from", &current_version());
+                }
                 let _ = finished.emit(
                     "update:progress",
                     ProgressPayload { phase: "install", percent: 100, error: None },
@@ -122,6 +127,9 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         )
         .await;
     if let Err(e) = result {
+        if let Ok(conn) = app.state::<AppState>().db.lock() {
+            let _ = crate::db::kv_set(&conn, "pending_update_from", "");
+        }
         let msg = e.to_string();
         let _ = app.emit(
             "update:progress",

@@ -12,6 +12,7 @@ import type {
   Anchor,
   Attachment,
   AttachmentDraft,
+  FullscreenMode,
   GoogleData,
   HomeBgPayload,
   HomeBgScope,
@@ -53,8 +54,10 @@ import {
 } from './i18n';
 import { Peeker, alertDurationMs, alive, byPriority, isCountdown, pageOf, pickPrimary, popupKeyOf } from './activity';
 import {
+  BROWSER_MIN,
   COMPACT_H,
   COMPACT_H_SLIM,
+  COMPACT_IDLE_MAX,
   COMPACT_LYRIC_MAX,
   COMPACT_MAX,
   COMPACT_MIN,
@@ -66,7 +69,7 @@ import {
 } from './sizes';
 import { FONT_BODY_B, FONT_COMPACT, FONT_MONO, FONT_SMALL, textWidth } from './measure';
 import { ambientAt } from './ambient';
-import { eventEnd, mergeEvents } from './agenda';
+import { AGENDA_ROTATE_MS, dayUpcoming, eventEnd, mergeEvents, rotateIndex } from './agenda';
 import { clamp, fmtClock, fmtSpeed, fmtTimer, fmtTotal, speedParts } from './format';
 import { normHex } from './evcolor';
 import { invalidLeads, maxLeadFor, normalizeLeads } from './remind';
@@ -86,6 +89,7 @@ export const DEFAULT_SETTINGS: Settings = {
   slim: false,
   hoverExpand: true,
   tuck: true,
+  fullscreenMode: 'indicator',
   edgeGlow: true,
   updateAuto: true,
   weatherEnabled: true,
@@ -308,8 +312,16 @@ function pushHist(hist: number[], v: number): number[] {
 
 function cleanSettings(s: Settings): Settings {
   const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+  const fullscreenMode: FullscreenMode =
+    s.fullscreenMode === 'indicator' || s.fullscreenMode === 'hide' || s.fullscreenMode === 'keep'
+      ? s.fullscreenMode
+      : s.tuck
+        ? 'indicator'
+        : 'keep';
   return {
     ...s,
+    fullscreenMode,
+    tuck: fullscreenMode !== 'keep',
     downWarnVal: num(s.downWarnVal, DEFAULT_SETTINGS.downWarnVal),
     upWarnVal: num(s.upWarnVal, DEFAULT_SETTINGS.upWarnVal),
     homeBgScope: s.homeBgScope === 'full' ? 'full' : 'header',
@@ -364,6 +376,7 @@ class Store {
     firstRun: false,
     shortcutErrors: [],
     version: '',
+    updatedFrom: null,
   });
   anchor = $state<Anchor>('top');
   shape = $state<Shape>('notch');
@@ -424,8 +437,10 @@ class Store {
   measured = $state<Record<string, number>>({});
   /** Lyrics consent card is showing on the media page. */
   lyricsAsk = $state(false);
-  /** Cursor resting on the closed notch over browser tabs: see-through. */
-  xray = $state(false);
+  /** Maximized browser is active under the notch: click to open (no hover-expand). */
+  browserOver = $state(false);
+  /** Cursor moved onto the resting notch over a maximized browser: minimized into a top-center pill. */
+  browserMin = $state(false);
   /** Weather on Home (null = off, not loaded yet or failed). */
   weather = $state.raw<WeatherNow | null>(null);
   private wxNameRetries = 0;
@@ -533,7 +548,7 @@ class Store {
             : p.source === 'media'
               ? 'media'
               : 'idle';
-    if (this.tucked && kind !== 'due' && kind !== 'countdown') return 'tucked';
+    if (this.tucked && this.settings.fullscreenMode !== 'keep' && kind !== 'due' && kind !== 'countdown') return 'tucked';
     return kind;
   });
   // ---- resting notch while a song plays without a lyric line: the song, then other widgets in turn
@@ -585,6 +600,14 @@ class Store {
 
   /** The resting notch shows a button (Join) and must take clicks right away. */
   compactAction = $derived(this.compactKind === 'countdown' && !!this.primary?.actions.includes('join'));
+  /** Resting notch minimized out of the way of browser tabs (click pill to open). */
+  browserDodged = $derived(
+    this.view === 'compact' && this.browserMin && this.compactKind !== 'tucked' && !this.compactAction,
+  );
+  /** Completely hidden during fullscreen (`fullscreenMode === 'hide'`; urgent alerts still appear). */
+  fsHidden = $derived(
+    this.view === 'compact' && this.compactKind === 'tucked' && this.settings.fullscreenMode === 'hide',
+  );
 
   pages = $derived.by((): PageId[] =>
     this.settings.pages.filter((p) => {
@@ -664,6 +687,12 @@ class Store {
     return out.sort((a, b) => a.at - b.at).slice(0, 30);
   });
 
+  /** Upcoming reminders + events on the same day as the soonest item within 24 h (resting notch rotation). */
+  faceNextDay = $derived(dayUpcoming(this.nextItems, this.now));
+  faceNextIdx = $derived(rotateIndex(this.faceNextDay.length, AGENDA_ROTATE_MS, this.now - this.rotEpoch));
+  /** Currently displayed upcoming reminder / event in the resting notch. */
+  faceNext = $derived<NextItem | null>(this.faceNextDay[this.faceNextIdx] ?? null);
+
   lyricLines = $derived.by((): LrcLine[] =>
     this.lyrics.status === 'found' && this.lyrics.key === this.mediaData?.trackKey ? parseLrc(this.lyrics.synced) : [],
   );
@@ -732,9 +761,13 @@ class Store {
     this.ready = true;
     void this.refreshWeather();
     setInterval(() => void this.refreshWeather(), 30 * 60_000);
+    const updatedFrom = this.info.updatedFrom;
     if (this.info.elevated) {
       // Windows blocks drag & drop from Explorer into an Administrator window.
-      setTimeout(() => this.toast(this.t('toast.elevated'), this.t('toast.elevatedSub'), 'warning', 9000), 2500);
+      setTimeout(
+        () => this.toast(this.t('toast.elevated'), this.t('toast.elevatedSub'), 'warning', 9000),
+        updatedFrom !== null ? 5800 : 2500,
+      );
     }
     if (!this.settings.onboarded) {
       this.view = 'welcome';
@@ -742,7 +775,13 @@ class Store {
       return;
     }
     if (this.view === 'splash') this.setView('compact');
-    this.warnShortcuts(this.info.shortcutErrors);
+    if (updatedFrom !== null && this.info.version) {
+      const sub = updatedFrom
+        ? this.t('upd.doneFrom', { from: updatedFrom, v: this.info.version })
+        : this.t('upd.doneSub', { v: this.info.version });
+      setTimeout(() => this.toast(this.t('upd.doneTitle'), sub, 'success', 4800), 450);
+    }
+    this.warnShortcuts(this.info.shortcutErrors, updatedFrom !== null ? 5500 : 600);
     this.pumpPopups();
   }
 
@@ -777,7 +816,10 @@ class Store {
       on<{ on: boolean }>('notch:visible', (p) => this.onVisible(p.on)),
       on<{ cmd: string }>('notch:command', (p) => this.onCommand(p.cmd)),
       on<{ key: string; count: number }>('notch:notice', (p) => this.onNotice(p)),
-      on<{ on: boolean }>('notch:xray', (p) => (this.xray = p.on)),
+      on<{ over: boolean; min: boolean }>('notch:browser', (p) => {
+        this.browserOver = p.over;
+        this.browserMin = p.min;
+      }),
       on<{ phase: 'download' | 'install' | 'error'; percent: number; error: string | null }>('update:progress', (p) =>
         this.onUpdateProgress(p),
       ),
@@ -851,7 +893,7 @@ class Store {
         this.openExpanded(this.toastData.page, true);
         return;
       }
-      if (this.view === 'compact' && this.settings.hoverExpand && !this.hoverSuppressed) {
+      if (this.view === 'compact' && this.settings.hoverExpand && !this.hoverSuppressed && !this.browserOver && !this.browserMin) {
         // Rust already waited for a short rest. A Join button in the notch
         // gets a moment so it can be clicked directly.
         const delay = this.compactAction ? 700 : 0;
@@ -944,12 +986,12 @@ class Store {
     }
   }
 
-  private warnShortcuts(failed: string[]) {
+  private warnShortcuts(failed: string[], delayMs = 600) {
     if (!failed.length) return;
     const key = this.settings.shortcutQuick;
     setTimeout(
       () => this.toast(this.t('toast.shortcutFailed', { key }), this.t('toast.shortcutFailedSub'), 'warning', 5200),
-      600,
+      delayMs,
     );
   }
 
@@ -1290,12 +1332,6 @@ class Store {
     }
   }
 
-  /** The next reminder / event within a day (resting notch). */
-  get faceNext(): NextItem | null {
-    const n = this.nextItems.find((i) => i.at >= this.now - 60_000);
-    return n && n.at - this.now < 24 * 3_600_000 ? n : null;
-  }
-
   // ====================================================== sizes
 
   /** Natural height reported by a measured view (only for the current content). */
@@ -1311,11 +1347,26 @@ class Store {
     const label = (txt: string) => textWidth(txt, FONT_MONO);
     switch (kind) {
       case 'idle': {
+        const s = this.settings;
         const l = this.faceText('left');
-        const r = this.faceText('right');
-        const lw = textWidth(l, FONT_COMPACT);
-        const rw = r ? textWidth(r, FONT_COMPACT) + 12 : 0;
-        return fitWidth(14 + lw + (r ? 22 + rw : 0) + 14, COMPACT_MIN, COMPACT_MAX);
+        // clockDate adds a 5 px gap between the clock and "· Thu Dec 10".
+        const lw = textWidth(l, FONT_COMPACT) + (s.faceLeft === 'clockDate' ? 5 : 0);
+        let rw = 0;
+        if (s.faceRight === 'next') {
+          const n = this.faceNext;
+          if (n) {
+            const titleW = Math.min(textWidth(n.title, FONT_COMPACT), 150);
+            const whenW = textWidth(fmtWhen(this.lang, n.at, this.now), FONT_COMPACT);
+            const total = this.faceNextDay.length;
+            const cntW = total > 1 ? textWidth(`${this.faceNextIdx + 1}/${total}`, FONT_SMALL) + 12 : 0;
+            // dot (6) + gap (6) + title + gap (6) + when + optional (gap 5 + counter pill)
+            rw = 12 + titleW + 6 + whenW + (cntW ? 5 + cntW : 0);
+          }
+        } else {
+          const r = this.faceText('right');
+          if (r) rw = textWidth(r, FONT_COMPACT);
+        }
+        return fitWidth(14 + lw + (rw ? 14 + rw : 0) + 14, COMPACT_MIN, COMPACT_IDLE_MAX);
       }
       case 'due':
       case 'countdown': {
@@ -1332,12 +1383,13 @@ class Store {
         const lyric = slot === 'song' ? this.compactLyric() : null;
         const isLyric = lyric !== null;
         const text = slot !== 'song' ? this.ambientText(slot) : (lyric ?? this.media?.title ?? '');
+        const agendaExtra = slot === 'agenda' && this.faceNextDay.length > 1 ? 34 : 0;
         // padding 14 + 16 · gap 8 · equalizer 14, then the pane: a lead (cover / icon / dot, + its gap) and the text.
         // The clock has no lead but its bigger time, divider and caps weekday need a little extra.
         const lead = slot === 'clock' ? 8 : slot === 'speed' ? 0 : slot === 'agenda' ? 14 : 26;
         const pad = isLyric ? 12 : 6;
-        const max = isLyric ? COMPACT_LYRIC_MAX : COMPACT_MAX;
-        return fitWidth(52 + lead + textWidth(text, FONT_COMPACT) + pad, 190, max);
+        const max = isLyric ? COMPACT_LYRIC_MAX : slot === 'agenda' ? COMPACT_IDLE_MAX : COMPACT_MAX;
+        return fitWidth(52 + lead + textWidth(text, FONT_COMPACT) + agendaExtra + pad, 190, max);
       }
       default:
         return COMPACT_MIN;
@@ -1358,6 +1410,7 @@ class Store {
     if (v === 'compact') {
       const kind = this.compactKind;
       if (kind === 'tucked') return TUCKED;
+      if (this.browserDodged) return BROWSER_MIN;
       const h = this.settings.slim ? COMPACT_H_SLIM : COMPACT_H;
       return { w: this.compactWidth(kind), h, r: h / 2 };
     }

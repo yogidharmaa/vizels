@@ -119,3 +119,25 @@ export function nextEvent(events: CalEvent[], now: number): CalEvent | null {
   }
   return best;
 }
+
+/** How long each event stays on the resting notch when rotating through a day's agendas. */
+export const AGENDA_ROTATE_MS = 6_000;
+
+/**
+ * Upcoming items on the same local day as the soonest upcoming item within 24 hours.
+ * Lets the resting notch rotate cleanly through every agenda scheduled for that day.
+ */
+export function dayUpcoming<T extends { at: number }>(items: readonly T[], now: number): T[] {
+  const first = items.find((i) => i.at >= now - 60_000);
+  if (!first || first.at - now >= 24 * 3_600_000) return [];
+  const k = dayKey(first.at);
+  return items.filter((i) => i.at >= now - 60_000 && dayKey(i.at) === k);
+}
+
+/** Index (`0..count-1`) shown after `elapsedMs`, advancing every `holdMs`. */
+export function rotateIndex(count: number, holdMs: number, elapsedMs: number): number {
+  if (count <= 1 || holdMs <= 0) return 0;
+  const cycle = count * holdMs;
+  const t = ((elapsedMs % cycle) + cycle) % cycle;
+  return Math.floor(t / holdMs);
+}
